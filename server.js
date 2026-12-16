@@ -41,7 +41,13 @@ function restDaysOf(user) {
 }
 function workdaysOf(user) { const rest = restDaysOf(user); return [0,1,2,3,4,5,6].filter(d => !rest.includes(d)); }
 
-/* ---- geolocalização: ponto só dentro da empresa ---- */
+/* ---- geolocalização: batida nunca é bloqueada por localização (Portaria 671);
+   fora do raio/sem GPS/sem configuração vira inconsistência para o gestor tratar ---- */
+const INCONSISTENCY_LABELS = {
+  FORA_DA_EMPRESA: 'Fora da empresa',
+  SEM_LOCALIZACAO: 'Sem localização (GPS negado ou inválido)',
+  LOCALIZACAO_NAO_CONFIGURADA: 'Localização da empresa não configurada',
+};
 const DEFAULT_RADIUS_METERS = 150;
 function validLatitude(v) { return typeof v === 'number' && Number.isFinite(v) && v >= -90 && v <= 90; }
 function validLongitude(v) { return typeof v === 'number' && Number.isFinite(v) && v >= -180 && v <= 180; }
@@ -70,13 +76,26 @@ function distanceMeters(a, b) { // haversine
   return 6371000 * 2 * Math.atan2(Math.sqrt(h), Math.sqrt(1 - h));
 }
 function parsePunchLocation(value) {
-  if (!value || typeof value !== 'object')
-    return { error: 'Localização obrigatória: permita o acesso à localização do celular para bater o ponto dentro da empresa.' };
+  if (!value || typeof value !== 'object') return null;
   const latitude = Number(value.latitude), longitude = Number(value.longitude);
-  if (!validLatitude(latitude) || !validLongitude(longitude))
-    return { error: 'Localização inválida: não consegui confirmar onde você está. Ative o GPS e tente de novo dentro da empresa.' };
+  if (!validLatitude(latitude) || !validLongitude(longitude)) return null;
   const accuracy = value.accuracy === undefined || value.accuracy === null ? null : Number(value.accuracy);
   return { latitude, longitude, accuracy: Number.isFinite(accuracy) && accuracy >= 0 ? Math.round(accuracy) : null };
+}
+/* Avalia a localização sem nunca bloquear o registro: devolve a localização
+   guardada na batida, com inconsistency = código ou null. */
+function assessPunchLocation(company, rawLocation) {
+  const location = parsePunchLocation(rawLocation);
+  if (!company)
+    return { latitude: location ? location.latitude : null, longitude: location ? location.longitude : null,
+      accuracy: location ? location.accuracy : null, distanceMeters: null, radiusMeters: null,
+      inconsistency: 'LOCALIZACAO_NAO_CONFIGURADA' };
+  if (!location)
+    return { latitude: null, longitude: null, accuracy: null, distanceMeters: null,
+      radiusMeters: company.radiusMeters, inconsistency: 'SEM_LOCALIZACAO' };
+  const distance = Math.round(distanceMeters(company, location));
+  return { ...location, distanceMeters: distance, radiusMeters: company.radiusMeters,
+    inconsistency: distance > company.radiusMeters ? 'FORA_DA_EMPRESA' : null };
 }
 
 /* Logo embutida em base64: o push pelo conector não sobe binário.
@@ -1606,7 +1625,11 @@ function daySummary(user, dateStr, includeLocation = false) {
   return { date: dateStr, punches: punches.map(p => ({ id: p.id, type: p.type, label: PUNCH_LABELS[p.type],
       time: partsInTz(new Date(p.at)).time.slice(0, 5), at: p.at, corrected: !!p.corrected,
       hasPhoto: !!p.photo, photoUrl: p.photo ? `/api/punch-photo?id=${p.id}` : null,
+      inconsistency: p.location ? (p.location.inconsistency || null) : null,
+      inconsistencyLabel: p.location && p.location.inconsistency ? INCONSISTENCY_LABELS[p.location.inconsistency] : null,
       location: includeLocation && p.location ? p.location : null })),
+    inconsistencies: punches.filter(p => p.location && p.location.inconsistency)
+      .map(p => p.location.inconsistency),
     workedMinutes: Math.round(worked), worked: fmtMinutes(worked), lateMinutes: late };
 }
 
@@ -1641,7 +1664,7 @@ function monthReport(user, month, includeLocation = false) { // month = 'YYYY-MM
   const daysInMonth = new Date(Date.UTC(y, m, 0)).getUTCDate();
   const today = partsInTz(new Date()).date;
   const restDays = restDaysOf(user);
-  const days = []; let totalWorked = 0, totalLate = 0, absences = 0, presentDays = 0;
+  const days = []; let totalWorked = 0, totalLate = 0, absences = 0, presentDays = 0, inconsistencyCount = 0;
   let restDayCount = 0, scheduledWorkDays = 0;
   for (let d = 1; d <= daysInMonth; d++) {
     const dateStr = `${month}-${String(d).padStart(2, '0')}`;
@@ -1654,7 +1677,7 @@ function monthReport(user, month, includeLocation = false) { // month = 'YYYY-MM
     if (hasPunch) presentDays++;
     if (isRestDay) restDayCount++; else scheduledWorkDays++;
     if (absent) absences++;
-    totalWorked += summary.workedMinutes; totalLate += summary.lateMinutes;
+    totalWorked += summary.workedMinutes; totalLate += summary.lateMinutes; inconsistencyCount += summary.inconsistencies.length;
     days.push({ ...summary, weekday, weekdayLabel: WEEKDAY_LABELS[weekday], isWorkday, isRestDay, absent });
   }
   const weekStarts = [...new Set(days.map(day => weekStartOf(day.date)))];
@@ -1665,7 +1688,7 @@ function monthReport(user, month, includeLocation = false) { // month = 'YYYY-MM
     totals: { workedMinutes: totalWorked, worked: fmtMinutes(totalWorked),
       lateMinutes: totalLate, absences, presentDays, workedDays: presentDays,
       restDays: restDayCount, scheduledWorkDays, overtimeMinutes,
-      overtime: fmtMinutes(overtimeMinutes), weeksOverLimit } };
+      overtime: fmtMinutes(overtimeMinutes), weeksOverLimit, inconsistencies: inconsistencyCount } };
 }
 
 /* ---- sessões ---- */
@@ -1827,27 +1850,31 @@ const server = http.createServer(async (req, res) => {
       if (!type) return send(res, 409, { error: 'Você já bateu os 4 pontos de hoje.' });
       const photo = parsePunchPhoto(body.photo);
       if (photo.error) return send(res, 400, { error: photo.error });
-      const company = companyLocation();
-      if (!company) return send(res, 409, { error: me.role === 'manager'
-        ? 'Localização da empresa ainda não configurada: configure latitude, longitude e raio na aba Empresa para liberar as batidas.'
-        : 'A localização da empresa ainda não foi configurada pelo gestor. Fale com o gestor para liberar a batida de ponto.' });
-      const location = parsePunchLocation(body.location);
-      if (location.error) return send(res, 400, { error: location.error });
-      const distance = Math.round(distanceMeters(company, location));
-      if (distance > company.radiusMeters)
-        return send(res, 403, { error: `Você está fora da empresa: distância aproximada de ${distance} m (limite de ${company.radiusMeters} m). O ponto só pode ser batido dentro da empresa.`,
-          distanceMeters: distance, radiusMeters: company.radiusMeters });
+      /* Portaria 671: o registro nunca é bloqueado por localização.
+         Fora do raio, sem GPS ou sem configuração, registra e marca inconsistência. */
+      const location = assessPunchLocation(companyLocation(), body.location);
       const punchId = id();
       const photoFile = `${punchId}.${photo.ext}`;
       fs.writeFileSync(path.join(PHOTOS_DIR, photoFile), photo.buffer, { mode: 0o600 });
       const punch = { id: punchId, userId: me.id, type, at: now.toISOString(), source: 'web',
-        location: { ...location, distanceMeters: distance, radiusMeters: company.radiusMeters },
+        location,
         photo: { file: photoFile, mime: photo.mime, size: photo.buffer.length,
           sha256: crypto.createHash('sha256').update(photo.buffer).digest('hex') } };
       db.punches.push(punch);
-      audit(me.id, 'punch', `${me.name} bateu ${PUNCH_LABELS[type]} às ${today.time} de ${today.date} (com foto, a ${distance} m da empresa)`);
+      const where = location.distanceMeters !== null ? `a ${location.distanceMeters} m da empresa` : 'sem distância calculada';
+      audit(me.id, 'punch', `${me.name} bateu ${PUNCH_LABELS[type]} às ${today.time} de ${today.date} (com foto, ${where})` +
+        (location.inconsistency ? ` — INCONSISTÊNCIA: ${location.inconsistency}` : ''));
       saveNow();
-      return send(res, 201, { punch: { type, label: PUNCH_LABELS[type], time: today.time.slice(0, 5), date: today.date, distanceMeters: distance },
+      const warning = location.inconsistency === 'FORA_DA_EMPRESA'
+        ? `Ponto registrado, mas marcado como fora da empresa (distância aproximada de ${location.distanceMeters} m, limite de ${location.radiusMeters} m). O gestor vai conferir.`
+        : location.inconsistency === 'SEM_LOCALIZACAO'
+        ? 'Ponto registrado, mas sem localização do celular. Ficou marcado para o gestor conferir; ative o GPS nas próximas batidas.'
+        : location.inconsistency === 'LOCALIZACAO_NAO_CONFIGURADA'
+        ? 'Ponto registrado. A localização da empresa ainda não foi configurada pelo gestor, então a batida ficou marcada para conferência.'
+        : null;
+      return send(res, 201, { punch: { type, label: PUNCH_LABELS[type], time: today.time.slice(0, 5), date: today.date,
+          distanceMeters: location.distanceMeters, radiusMeters: location.radiusMeters,
+          inconsistency: location.inconsistency }, warning,
         today: daySummary(me, today.date), nextPunch: nextPunchType(me.id, today.date) });
     }
 
@@ -1864,7 +1891,7 @@ const server = http.createServer(async (req, res) => {
       return send(res, 200, fs.readFileSync(full), punch.photo.mime, { 'Cache-Control': 'private, no-store' });
     }
 
-    /* gestor: localização da empresa (ponto só dentro do raio) */
+    /* gestor: localização da empresa (raio de referência; fora dele vira inconsistência) */
     if (pathname === '/api/company-location' && req.method === 'GET') {
       if (!requireManager()) return;
       return send(res, 200, { companyLocation: companyLocation(), defaultRadiusMeters: DEFAULT_RADIUS_METERS });
@@ -1959,7 +1986,7 @@ const server = http.createServer(async (req, res) => {
       const reports = db.users.map(user => monthReport(user, month, true));
       const lines = ['RELATÓRIO MENSAL DO PONTO — SS CAPITAL PRIME', `mes;${month}`, '',
         'BATIDAS DO MÊS',
-        'funcionario;email;data;dia_semana;tipo_dia;entrada;saida_almoco;volta_almoco;saida;horas_trabalhadas;atraso_min;falta;batida_corrigida;distancia_maxima_empresa_m'];
+        'funcionario;email;data;dia_semana;tipo_dia;entrada;saida_almoco;volta_almoco;saida;horas_trabalhadas;atraso_min;falta;batida_corrigida;distancia_maxima_empresa_m;inconsistencias'];
       for (const report of reports) {
         const user = report.user;
         for (const day of report.days) {
@@ -1968,16 +1995,17 @@ const server = http.createServer(async (req, res) => {
             day.isRestDay ? 'FOLGA' : 'TRABALHO', t('entrada'), t('saida_almoco'), t('volta_almoco'), t('saida'),
             day.worked, day.lateMinutes, day.absent ? 'SIM' : '',
             day.punches.some(p => p.corrected) ? 'SIM' : '',
-            day.punches.reduce((max, p) => Math.max(max, p.location ? p.location.distanceMeters : 0), 0) || '']));
+            day.punches.reduce((max, p) => Math.max(max, p.location && p.location.distanceMeters ? p.location.distanceMeters : 0), 0) || '',
+            [...new Set(day.inconsistencies)].join(' + ')]));
         }
       }
       lines.push('', 'RESUMO DO MÊS PARA O CONTADOR',
-        'funcionario;email;mes;folgas_definidas;dias_previstos;dias_trabalhados;folgas_no_mes;faltas;atraso_min;horas_no_mes;horas_extras_semana;semanas_acima_do_limite');
+        'funcionario;email;mes;folgas_definidas;dias_previstos;dias_trabalhados;folgas_no_mes;faltas;atraso_min;horas_no_mes;horas_extras_semana;semanas_acima_do_limite;inconsistencias_no_mes');
       for (const report of reports) {
         const t = report.totals;
         lines.push(csvRow([report.user.name, report.user.email, month,
           report.user.restDayLabels.join(' e '), t.scheduledWorkDays, t.workedDays, t.restDays,
-          t.absences, t.lateMinutes, t.worked, t.overtime, t.weeksOverLimit]));
+          t.absences, t.lateMinutes, t.worked, t.overtime, t.weeksOverLimit, t.inconsistencies]));
       }
       lines.push('', 'HORAS POR SEMANA (segunda a domingo)',
         'funcionario;email;semana_inicio;semana_fim;horas_na_semana;limite_semanal;horas_extras;alerta_limite');
@@ -2029,4 +2057,4 @@ const server = http.createServer(async (req, res) => {
 if (require.main === module) {
   server.listen(PORT, () => console.log(`Ponto SS Capital Prime rodando em http://localhost:${PORT}`));
 }
-module.exports = { server, PUNCH_TYPES, PUNCH_LABELS, WEEKDAY_LABELS, fmtMinutes, partsInTz, weeklyLimitMinutes, normalizeRestDays, parsePunchPhoto, MAX_PHOTO_BYTES, distanceMeters, normalizeCompanyLocation, parsePunchLocation, DEFAULT_RADIUS_METERS };
+module.exports = { server, PUNCH_TYPES, PUNCH_LABELS, WEEKDAY_LABELS, fmtMinutes, partsInTz, weeklyLimitMinutes, normalizeRestDays, parsePunchPhoto, MAX_PHOTO_BYTES, distanceMeters, normalizeCompanyLocation, parsePunchLocation, assessPunchLocation, INCONSISTENCY_LABELS, DEFAULT_RADIUS_METERS };

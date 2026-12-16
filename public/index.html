@@ -134,7 +134,7 @@
 
       <section id="tab-company" class="card hidden">
         <h2>Localização da empresa</h2>
-        <p class="small" style="margin-top:6px">O ponto só pode ser batido dentro da empresa: o celular do funcionário precisa estar dentro do raio abaixo. Fique dentro da empresa e toque em "Usar minha localização atual", ou informe latitude e longitude.</p>
+        <p class="small" style="margin-top:6px">O raio abaixo é a referência da empresa: batida dentro dele entra normal; fora dele, sem GPS ou sem configuração, o ponto é registrado mesmo assim e fica marcado como inconsistência para você conferir (a lei não permite bloquear o registro). Fique dentro da empresa e toque em "Usar minha localização atual", ou informe latitude e longitude.</p>
         <p class="small" id="companyStatus" style="margin-top:10px"></p>
         <div class="row">
           <div><label>Latitude</label><input id="co-lat" inputmode="decimal" placeholder="-3.800000"></div>
@@ -258,22 +258,17 @@ async function logout() { await post('/api/logout'); location.reload(); }
 let camStream = null, capturedPhoto = null, punchLocation = null;
 function getLocation() {
   return new Promise((resolve, reject) => {
-    if (!navigator.geolocation) return reject(new Error('Este aparelho não tem geolocalização. O ponto só pode ser batido dentro da empresa, com GPS ativo.'));
+    if (!navigator.geolocation) return reject(new Error('Este aparelho não tem geolocalização.')) ;
     navigator.geolocation.getCurrentPosition(
       pos => resolve({ latitude: pos.coords.latitude, longitude: pos.coords.longitude, accuracy: pos.coords.accuracy }),
-      () => reject(new Error('Localização obrigatória: permita o acesso à localização do celular e tente de novo dentro da empresa.')),
+      () => reject(new Error('Sem localização do celular.')),
       { enableHighAccuracy: true, timeout: 15000, maximumAge: 30000 });
   });
 }
 async function punch() {
-  if (!state.companyLocationConfigured) {
-    showMsg(state.me.role === 'manager'
-      ? 'Configure a localização da empresa na aba Empresa para liberar as batidas.'
-      : 'A localização da empresa ainda não foi configurada pelo gestor. Fale com o gestor para liberar a batida de ponto.');
-    return;
-  }
+  /* localização nunca bloqueia a batida: sem GPS, registra marcado como inconsistência */
   try { punchLocation = await getLocation(); }
-  catch (e) { showMsg(e.message); return; }
+  catch (e) { punchLocation = null; }
   capturedPhoto = null;
   $('camTitle').textContent = 'Foto para bater ' + (state.nextPunchLabel || 'o ponto').toLowerCase();
   $('camPreview').classList.add('hidden'); $('camVideo').classList.remove('hidden');
@@ -320,7 +315,7 @@ async function confirmPunch() {
   try {
     const r = await post('/api/punch', { photo: capturedPhoto, location: punchLocation });
     closeCamera();
-    showMsg(`${r.punch.label} registrada às ${r.punch.time}, com foto, a ${r.punch.distanceMeters} m da empresa. Bom trabalho!`, true);
+    showMsg(r.warning || `${r.punch.label} registrada às ${r.punch.time}, com foto, a ${r.punch.distanceMeters} m da empresa. Bom trabalho!`, !r.warning);
     await load();
   } catch (e) { closeCamera(); showMsg(e.message); }
   $('camConfirm').disabled = false;
@@ -338,8 +333,8 @@ async function loadCompanyLocation() {
     const r = await api('/api/company-location');
     const loc = r.companyLocation;
     $('companyStatus').innerHTML = loc
-      ? `Configurada: <b>${loc.latitude}, ${loc.longitude}</b> · raio de <b>${loc.radiusMeters} m</b>. Batidas fora desse raio são recusadas.`
-      : '<span class="absent">Ainda não configurada:</span> nenhum funcionário consegue bater ponto até você salvar a localização da empresa.';
+      ? `Configurada: <b>${loc.latitude}, ${loc.longitude}</b> · raio de <b>${loc.radiusMeters} m</b>. Batidas fora desse raio são registradas e marcadas como inconsistência para você conferir.`
+      : '<span class="absent">Ainda não configurada:</span> as batidas são registradas, mas ficam marcadas como inconsistência até você salvar a localização da empresa.';
     if (loc) { $('co-lat').value = loc.latitude; $('co-lng').value = loc.longitude; $('co-radius').value = loc.radiusMeters; }
   } catch (e) { showMsg(e.message); }
 }
@@ -349,13 +344,13 @@ async function useMyLocation() {
     $('co-lat').value = loc.latitude.toFixed(6);
     $('co-lng').value = loc.longitude.toFixed(6);
     showMsg('Localização atual preenchida. Confira o raio e toque em salvar.', true);
-  } catch (e) { showMsg(e.message); }
+  } catch (e) { showMsg('Não consegui pegar sua localização: permita o acesso à localização do celular e tente de novo dentro da empresa.'); }
 }
 async function saveCompanyLocation() {
   try {
     await post('/api/company-location', { latitude: Number($('co-lat').value), longitude: Number($('co-lng').value),
       radiusMeters: Number($('co-radius').value || 150) });
-    showMsg('Localização da empresa salva. Agora o ponto só bate dentro do raio configurado.', true);
+    showMsg('Localização da empresa salva. Batidas fora do raio ficam marcadas como inconsistência.', true);
     await load(); loadCompanyLocation();
   } catch (e) { showMsg(e.message); }
 }
@@ -364,8 +359,9 @@ async function loadTeam() {
     const r = await api('/api/today');
     $('teamTable').innerHTML = '<table><tr><th>Funcionário</th><th>Batidas</th><th>Horas</th><th>Situação</th></tr>' +
       r.rows.map(row => {
-        const times = row.punches.map(p => p.time + (p.location ? ` <span class="small">(${p.location.distanceMeters} m)</span>` : '') + (p.hasPhoto ? ` <img class="photo-thumb" src="${p.photoUrl}" alt="Foto" onclick="window.open('${p.photoUrl}','_blank')">` : '')).join('<br>') || '—';
+        const times = row.punches.map(p => p.time + (p.location && p.location.distanceMeters !== null ? ` <span class="small">(${p.location.distanceMeters} m)</span>` : '') + (p.inconsistency ? ` <span class="absent">⚠ ${esc(p.inconsistencyLabel || p.inconsistency)}</span>` : '') + (p.hasPhoto ? ` <img class="photo-thumb" src="${p.photoUrl}" alt="Foto" onclick="window.open('${p.photoUrl}','_blank')">` : '')).join('<br>') || '—';
         const sit = !row.punches.length ? '<span class="absent">Sem batida</span>'
+          : row.inconsistencies && row.inconsistencies.length ? `<span class="absent">⚠ ${row.inconsistencies.length} inconsistência(s)</span>`
           : row.lateMinutes ? `<span class="late">Atraso ${row.lateMinutes} min</span>` : '<span class="good">No horário</span>';
         return `<tr><td><b>${esc(row.user.name)}</b><br><span class="small">${esc(row.user.scheduleStart)}–${esc(row.user.scheduleEnd)}</span></td><td>${times}</td><td>${row.worked}</td><td>${sit}</td></tr>`;
       }).join('') + '</table>';
@@ -409,8 +405,9 @@ async function toggleUser(userId) {
 function reportHtml(report) {
   const t = report.totals;
   const rows = report.days.map(d => {
-    const byType = type => { const p = d.punches.find(x => x.type === type); return p ? `<span title="ID ${p.id}${p.corrected ? ' (corrigida)' : ''}${p.location ? ` · ${p.location.latitude}, ${p.location.longitude}` : ''}">${p.time}${p.corrected ? '*' : ''}</span>${p.location ? `<br><span class="small">${p.location.distanceMeters} m</span>` : ''}${p.hasPhoto ? `<br><img class="photo-thumb" src="${p.photoUrl}" alt="Foto da batida" onclick="window.open('${p.photoUrl}','_blank')">` : ''}` : '—'; };
-    const status = d.isRestDay ? '<span class="good">FOLGA</span>'
+    const byType = type => { const p = d.punches.find(x => x.type === type); return p ? `<span title="ID ${p.id}${p.corrected ? ' (corrigida)' : ''}${p.location && p.location.latitude !== null ? ` · ${p.location.latitude}, ${p.location.longitude}` : ''}">${p.time}${p.corrected ? '*' : ''}</span>${p.location && p.location.distanceMeters !== null ? `<br><span class="small">${p.location.distanceMeters} m</span>` : ''}${p.inconsistency ? `<br><span class="absent">⚠ ${esc(p.inconsistency)}</span>` : ''}${p.hasPhoto ? `<br><img class="photo-thumb" src="${p.photoUrl}" alt="Foto da batida" onclick="window.open('${p.photoUrl}','_blank')">` : ''}` : '—'; };
+    const status = d.inconsistencies && d.inconsistencies.length ? `<span class="absent">⚠ ${[...new Set(d.inconsistencies)].join(' + ')}</span>`
+      : d.isRestDay ? '<span class="good">FOLGA</span>'
       : d.absent ? '<span class="absent">FALTA</span>'
       : d.lateMinutes ? `<span class="late">${d.lateMinutes} min</span>` : '';
     return `<tr><td>${d.date.slice(8)}/${d.date.slice(5, 7)}<br><span class="small">${esc(d.weekdayLabel)}</span></td><td>${byType('entrada')}</td><td>${byType('saida_almoco')}</td>
@@ -421,7 +418,7 @@ function reportHtml(report) {
     <td>${w.overLimit ? '<span class="absent">ACIMA DO LIMITE</span>' : '<span class="good">OK</span>'}</td></tr>`).join('');
   return `<h3 style="margin:14px 0 6px">${esc(report.user.name)}</h3>
     <p class="small">Folgas: <b>${esc(report.user.restDayLabels.join(' e '))}</b> · Dias trabalhados: <b>${t.workedDays}</b> de ${t.scheduledWorkDays} previstos · Folgas no mês: <b>${t.restDays}</b> · Faltas: <b>${t.absences}</b></p>
-    <p class="small">Horas no mês: <b>${t.worked}</b> · Horas extras na semana: <b>${t.overtime}</b> · Atrasos: <b>${t.lateMinutes} min</b>${t.weeksOverLimit ? ` · <span class="absent">${t.weeksOverLimit} semana(s) acima do limite</span>` : ''}</p>
+    <p class="small">Horas no mês: <b>${t.worked}</b> · Horas extras na semana: <b>${t.overtime}</b> · Atrasos: <b>${t.lateMinutes} min</b>${t.weeksOverLimit ? ` · <span class="absent">${t.weeksOverLimit} semana(s) acima do limite</span>` : ''}${t.inconsistencies ? ` · <span class="absent">⚠ ${t.inconsistencies} inconsistência(s) de localização</span>` : ''}</p>
     <div style="overflow-x:auto"><table><tr><th>Semana</th><th>Horas</th><th>Limite</th><th>Extras</th><th></th></tr>${weekRows}</table></div>
     <div style="overflow-x:auto"><table><tr><th>Dia</th><th>Entrada</th><th>Almoço</th><th>Volta</th><th>Saída</th><th>Horas</th><th></th></tr>${rows}</table></div>
     <p class="small">* batida corrigida com justificativa (original preservada na auditoria).</p>`;

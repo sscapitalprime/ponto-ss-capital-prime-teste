@@ -20,17 +20,17 @@ Node puro, zero dependências — mesmo padrão do CRM.
   (JPEG/PNG de verdade) e pelo tamanho (máx. 1 MB), guarda a foto privada em
   `data/photos/` ligada à batida, com hash SHA-256. O gestor vê a foto de cada
   batida em "Equipe hoje" e no relatório; o funcionário vê só as próprias.
-- **Geolocalização obrigatória — ponto só dentro da empresa:** na aba **Empresa**, o
-  gestor configura latitude/longitude da empresa e o raio permitido em metros
+- **Geolocalização sem bloquear o registro (Portaria 671):** na aba **Empresa**, o
+  gestor configura latitude/longitude da empresa e o raio de referência em metros
   (padrão **150 m**, entre 20 e 5000 m), podendo tocar em "Usar minha localização
-  atual" estando dentro da empresa. Cada batida exige as coordenadas do celular
-  (GPS); o servidor calcula a distância (haversine) e **recusa** batida sem
-  localização, com coordenada inválida ou fora do raio, mostrando a distância
-  aproximada. Se a empresa ainda não configurou a localização, a batida do
-  funcionário é recusada orientando falar com o gestor. Coordenadas, precisão,
-  distância e raio ficam guardados na batida; o gestor vê a distância em
-  "Equipe hoje" e no relatório (coordenadas no título da batida), e o CSV traz a
-  distância máxima do dia. O funcionário não vê as coordenadas da empresa.
+  atual" estando dentro da empresa. A batida **nunca é recusada por localização**:
+  dentro do raio entra normal; fora do raio, sem GPS/coordenada inválida ou sem
+  configuração da empresa, ela é **registrada com foto, hora e localização** e
+  marcada como inconsistência (`FORA_DA_EMPRESA`, `SEM_LOCALIZACAO` ou
+  `LOCALIZACAO_NAO_CONFIGURADA`), com aviso ao funcionário e alerta ao gestor em
+  "Equipe hoje", no relatório mensal e no CSV do contador (distância e marca).
+  Coordenadas, precisão, distância, raio e marca ficam guardados na batida
+  imutável e na auditoria. O funcionário não vê as coordenadas da empresa.
   Configurar/alterar a localização fica na auditoria.
 - **Registro imutável:** batida não pode ser editada nem apagada — não existe essa função.
   Correção só pelo gestor, como **registro novo com justificativa obrigatória**; a batida

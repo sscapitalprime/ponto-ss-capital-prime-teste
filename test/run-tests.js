@@ -10,7 +10,7 @@ const PORT = 3399;
 const BASE = `http://127.0.0.1:${PORT}`;
 const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ponto-ss-test-'));
 process.env.PONTO_DATA_DIR = dataDir;
-const { weeklyLimitMinutes, normalizeRestDays, parsePunchPhoto, distanceMeters, normalizeCompanyLocation, parsePunchLocation, DEFAULT_RADIUS_METERS } = require('../server.js');
+const { weeklyLimitMinutes, normalizeRestDays, parsePunchPhoto, distanceMeters, normalizeCompanyLocation, parsePunchLocation, assessPunchLocation, DEFAULT_RADIUS_METERS } = require('../server.js');
 const PHOTO = 'data:image/jpeg;base64,' + Buffer.concat([Buffer.from([0xff,0xd8,0xff,0xe0]), Buffer.alloc(300, 7), Buffer.from([0xff,0xd9])]).toString('base64');
 const COMPANY = { latitude: -3.8, longitude: -49.67 };
 const NEAR = { latitude: -3.8005, longitude: -49.6705, accuracy: 12 }; // ~78 m
@@ -56,7 +56,11 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
     check('raio padrão da empresa é 150 m', DEFAULT_RADIUS_METERS === 150 && normalizeCompanyLocation(COMPANY).radiusMeters === 150);
     check('localização da empresa inválida é recusada', !!normalizeCompanyLocation({ latitude: 999, longitude: 0 }).error && !!normalizeCompanyLocation({ ...COMPANY, radiusMeters: 5 }).error);
     check('distância haversine: perto dentro, longe fora', distanceMeters(COMPANY, NEAR) < 150 && distanceMeters(COMPANY, FAR) > 1000);
-    check('batida sem coordenadas é recusada na validação', !!parsePunchLocation(null).error && !!parsePunchLocation({ latitude: 'x', longitude: 0 }).error);
+    check('coordenada ausente/inválida vira null (não bloqueia)', parsePunchLocation(null) === null && parsePunchLocation({ latitude: 'x', longitude: 0 }) === null);
+    check('assess: dentro do raio sem inconsistência', assessPunchLocation({ ...COMPANY, radiusMeters: 150 }, NEAR).inconsistency === null);
+    check('assess: fora do raio marca FORA_DA_EMPRESA', assessPunchLocation({ ...COMPANY, radiusMeters: 150 }, FAR).inconsistency === 'FORA_DA_EMPRESA');
+    check('assess: sem GPS marca SEM_LOCALIZACAO', assessPunchLocation({ ...COMPANY, radiusMeters: 150 }, null).inconsistency === 'SEM_LOCALIZACAO');
+    check('assess: sem configuração marca LOCALIZACAO_NAO_CONFIGURADA', assessPunchLocation(null, NEAR).inconsistency === 'LOCALIZACAO_NAO_CONFIGURADA');
 
     let r = await req('GET', '/api/state');
     check('estado inicial pede setup', r.json.needsSetup === true);
@@ -111,7 +115,7 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
     check('parsePunchPhoto recusa foto gigante', !!parsePunchPhoto('data:image/jpeg;base64,' + Buffer.concat([Buffer.from([0xff,0xd8,0xff]), Buffer.alloc(1100000, 1)]).toString('base64')).error);
 
     r = await req('POST', '/api/punch', { cookie: empCookie, body: { photo: PHOTO, location: NEAR } });
-    check('sem localização da empresa configurada, batida é recusada', r.status === 409 && /Fale com o gestor/.test(r.json.error));
+    check('sem localização da empresa configurada, batida registra marcada', r.status === 201 && r.json.punch.type === 'entrada' && r.json.punch.inconsistency === 'LOCALIZACAO_NAO_CONFIGURADA' && !!r.json.warning);
     r = await req('POST', '/api/company-location', { cookie: empCookie, body: { ...COMPANY, radiusMeters: 150 } });
     check('funcionário não configura localização da empresa', r.status === 403);
     r = await req('POST', '/api/company-location', { cookie: managerCookie, body: { latitude: 999, longitude: 0 } });
@@ -121,20 +125,11 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
     r = await req('GET', '/api/state', { cookie: empCookie });
     check('funcionário sabe que localização está configurada, sem ver coordenadas', r.json.companyLocationConfigured === true && r.json.companyLocation === null);
     r = await req('POST', '/api/punch', { cookie: empCookie, body: { photo: PHOTO } });
-    check('batida sem localização do celular é recusada', r.status === 400 && /Localização obrigatória/.test(r.json.error));
+    check('batida sem localização do celular registra marcada SEM_LOCALIZACAO', r.status === 201 && r.json.punch.type === 'saida_almoco' && r.json.punch.inconsistency === 'SEM_LOCALIZACAO' && !!r.json.warning);
     r = await req('POST', '/api/punch', { cookie: empCookie, body: { photo: PHOTO, location: { latitude: 999, longitude: 0 } } });
-    check('batida com coordenada inválida é recusada', r.status === 400 && /Localização inválida/.test(r.json.error));
+    check('batida com coordenada inválida registra marcada SEM_LOCALIZACAO', r.status === 201 && r.json.punch.type === 'volta_almoco' && r.json.punch.inconsistency === 'SEM_LOCALIZACAO');
     r = await req('POST', '/api/punch', { cookie: empCookie, body: { photo: PHOTO, location: FAR } });
-    check('batida fora da empresa é recusada com distância', r.status === 403 && /fora da empresa/.test(r.json.error) && r.json.distanceMeters > 1000 && r.json.radiusMeters === 150);
-
-    const types = [];
-    for (let i = 0; i < 4; i++) {
-      r = await req('POST', '/api/punch', { cookie: empCookie, body: { photo: PHOTO, location: NEAR } });
-      types.push(r.json.punch && r.json.punch.type);
-      check(`batida ${i + 1} registrada (${types[i]})`, r.status === 201);
-    }
-    check('sequência entrada→almoço→volta→saída',
-      JSON.stringify(types) === JSON.stringify(['entrada', 'saida_almoco', 'volta_almoco', 'saida']));
+    check('batida fora da empresa registra marcada FORA_DA_EMPRESA com distância', r.status === 201 && r.json.punch.type === 'saida' && r.json.punch.inconsistency === 'FORA_DA_EMPRESA' && r.json.punch.distanceMeters > 1000 && r.json.punch.radiusMeters === 150 && /fora da empresa/.test(r.json.warning));
     r = await req('POST', '/api/punch', { cookie: empCookie, body: { photo: PHOTO, location: NEAR } });
     check('5ª batida no dia é bloqueada', r.status === 409);
 
@@ -150,6 +145,7 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
     const entradaId = today.punches.find(p => p.type === 'entrada').id;
     check('batidas do relatório trazem foto', today.punches.every(p => p.hasPhoto && p.photoUrl));
     check('funcionário não vê coordenadas no próprio relatório', today.punches.every(p => p.location === null));
+    check('relatório marca as 4 inconsistências do dia', JSON.stringify(today.inconsistencies) === JSON.stringify(['LOCALIZACAO_NAO_CONFIGURADA','SEM_LOCALIZACAO','SEM_LOCALIZACAO','FORA_DA_EMPRESA']));
     const photoUrl = today.punches.find(p => p.type === 'entrada').photoUrl;
     let photoRes = await fetch(BASE + photoUrl, { headers: { Cookie: empCookie } });
     check('funcionário vê a própria foto', photoRes.status === 200 && photoRes.headers.get('content-type').includes('image/jpeg'));
@@ -172,7 +168,7 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
     r = await req('GET', '/api/report?userId=' + employeeId, { cookie: managerCookie });
     const corrected = r.json.reports[0].days.flatMap(d => d.punches).find(p => p.id === entradaId);
     check('relatório marca batida corrigida', corrected && corrected.corrected === true);
-    check('gestor vê localização e distância da batida', corrected.location && corrected.location.distanceMeters < 150 && corrected.location.latitude === NEAR.latitude);
+    check('gestor vê localização e marca da batida', corrected.location && corrected.location.latitude === NEAR.latitude && corrected.inconsistency === 'LOCALIZACAO_NAO_CONFIGURADA');
 
     r = await req('POST', '/api/corrections', { cookie: managerCookie, body: { punchId: entradaId, correctedAt: new Date(Date.now() - 50 * 3600e3).toISOString(), justification: 'Teste de alerta de jornada semanal' } });
     check('correção para teste de horas extras registrada', r.status === 201);
@@ -195,13 +191,16 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
     check('CSV traz horas por semana e alerta', r.text.includes('HORAS POR SEMANA') && r.text.includes('ACIMA DO LIMITE'));
     check('CSV marca folgas', r.text.includes('FOLGA') && r.text.includes('domingo e sábado'));
     check('CSV traz distância máxima da empresa', r.text.includes('distancia_maxima_empresa_m'));
+    check('CSV marca FORA_DA_EMPRESA e demais inconsistências', r.text.includes('inconsistencias') && r.text.includes('FORA_DA_EMPRESA') && r.text.includes('SEM_LOCALIZACAO') && r.text.includes('LOCALIZACAO_NAO_CONFIGURADA'));
+    check('CSV resumo traz inconsistências do mês', r.text.includes('inconsistencias_no_mes'));
     r = await req('GET', '/api/export.csv', { cookie: empCookie });
     check('funcionário não exporta CSV', r.status === 403);
 
     r = await req('GET', '/api/today', { cookie: managerCookie });
     check('gestor vê resumo da equipe hoje', r.status === 200 && r.json.rows.length === 3);
     check('equipe hoje traz fotos das batidas', r.json.rows.some(row => row.punches.length && row.punches.every(p => p.hasPhoto)));
-    check('equipe hoje traz distância das batidas ao gestor', r.json.rows.some(row => row.punches.length && row.punches.every(p => p.location && p.location.distanceMeters < 150)));
+    check('equipe hoje alerta inconsistências ao gestor', r.json.rows.some(row => row.inconsistencies && row.inconsistencies.includes('FORA_DA_EMPRESA')));
+    check('equipe hoje traz distância da batida fora ao gestor', r.json.rows.some(row => row.punches.some(p => p.location && p.location.distanceMeters > 1000)));
 
     r = await req('POST', '/api/users/toggle', { cookie: managerCookie, body: { userId: employeeId } });
     check('gestor desativa funcionário', r.status === 200 && r.json.user.active === false);
@@ -211,7 +210,8 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
     const dbFile = JSON.parse(fs.readFileSync(path.join(dataDir, 'db.json'), 'utf8'));
     check('batidas originais continuam no banco (4)', dbFile.punches.length === 4);
     check('foto guardada ligada à batida com hash', dbFile.punches.every(p => p.photo && p.photo.sha256 && fs.existsSync(path.join(dataDir, 'photos', p.photo.file))));
-    check('localização guardada ligada à batida', dbFile.punches.every(p => p.location && p.location.distanceMeters < 150 && p.location.radiusMeters === 150));
+    check('localização e marcas guardadas ligadas às batidas', JSON.stringify(dbFile.punches.map(p => p.location.inconsistency)) === JSON.stringify(['LOCALIZACAO_NAO_CONFIGURADA','SEM_LOCALIZACAO','SEM_LOCALIZACAO','FORA_DA_EMPRESA']) && dbFile.punches[3].location.distanceMeters > 1000);
+    check('auditoria registra inconsistência da batida', dbFile.audit.some(a => a.action === 'punch' && /INCONSISTÊNCIA: FORA_DA_EMPRESA/.test(a.detail)));
     check('configuração da empresa guardada no banco', dbFile.settings.companyLocation.latitude === COMPANY.latitude && dbFile.settings.companyLocation.radiusMeters === 150);
     check('senha gravada com hash scrypt', dbFile.users.every(u => u.passwordHash.startsWith('scrypt$')));
     check('correções guardadas separadas da batida', dbFile.corrections.length === 2);
