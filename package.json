@@ -1,0 +1,1 @@
+{"description":"Ponto eletrônico da SS Capital Prime Empreendimentos (versão de teste)","engines":{"node":">=18"},"name":"ponto-ss-capital-prime","private":true,"scripts":{"start":"node server.js","test":"node test/run-tests.js"},"version":"0.1.0"}

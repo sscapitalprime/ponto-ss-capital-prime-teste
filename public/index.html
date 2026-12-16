@@ -1,0 +1,297 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Ponto Eletrônico — SS Capital Prime</title>
+<style>
+  :root{--bg:#060f1e;--card:#0c1d36;--card2:#102a44;--line:#1e3a5c;--gold:#d4af37;--gold2:#f0d47a;--text:#f4f7fb;--muted:#a9bdd4;--ok:#2dd4bf;--bad:#f87171}
+  *{box-sizing:border-box;margin:0;padding:0}
+  body{font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;background:radial-gradient(900px 500px at 50% -10%,#12325c,var(--bg));color:var(--text);min-height:100dvh}
+  .wrap{max-width:760px;margin:0 auto;padding:20px 16px 48px}
+  .logo{display:block;width:min(280px,72vw);margin:10px auto 4px}
+  h1{text-align:center;font-size:1.25rem;letter-spacing:.04em;color:var(--gold2)}
+  .sub{text-align:center;color:var(--muted);font-size:.9rem;margin:4px 0 20px}
+  .card{background:linear-gradient(180deg,var(--card2),var(--card));border:1px solid var(--line);border-radius:18px;padding:20px;margin-bottom:16px;box-shadow:0 12px 32px rgba(0,0,0,.35)}
+  label{display:block;font-size:.85rem;color:var(--muted);margin:12px 0 6px}
+  input,select{width:100%;padding:13px 14px;border-radius:12px;border:1px solid var(--line);background:#081527;color:var(--text);font-size:1rem}
+  input:focus,select:focus{outline:2px solid var(--gold);border-color:transparent}
+  button{cursor:pointer;border:0;border-radius:12px;font-weight:700;font-size:1rem;padding:14px 18px}
+  .primary{width:100%;margin-top:18px;background:linear-gradient(180deg,var(--gold2),var(--gold));color:#1a1405}
+  .ghost{background:transparent;color:var(--muted);border:1px solid var(--line);padding:9px 14px;font-size:.9rem}
+  .msg{display:none;padding:12px 14px;border-radius:12px;margin-bottom:14px;font-size:.95rem}
+  .msg.err{display:block;background:rgba(248,113,113,.14);border:1px solid var(--bad);color:#fecaca}
+  .msg.ok{display:block;background:rgba(45,212,191,.12);border:1px solid var(--ok);color:#99f6e4}
+  .top{display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:16px}
+  .top .who{font-size:.95rem;color:var(--muted)} .top .who b{color:var(--text)}
+  .clock{text-align:center;font-size:2.6rem;font-weight:800;letter-spacing:.03em}
+  .date{text-align:center;color:var(--muted);margin-bottom:16px;text-transform:capitalize}
+  .punch{width:100%;padding:22px;font-size:1.3rem;border-radius:16px;background:linear-gradient(180deg,var(--gold2),var(--gold));color:#1a1405;box-shadow:0 10px 28px rgba(212,175,55,.35)}
+  .punch:disabled{opacity:.45;box-shadow:none}
+  .today{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:16px}
+  .slot{background:#081527;border:1px solid var(--line);border-radius:12px;padding:12px;text-align:center}
+  .slot small{display:block;color:var(--muted);font-size:.78rem;margin-bottom:4px}
+  .slot b{font-size:1.15rem} .slot.done b{color:var(--ok)}
+  .tabs{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px}
+  .tabs button{background:#081527;color:var(--muted);border:1px solid var(--line);padding:10px 14px;font-size:.92rem}
+  .tabs button.on{background:var(--gold);color:#1a1405;border-color:var(--gold)}
+  table{width:100%;border-collapse:collapse;font-size:.9rem}
+  th,td{padding:9px 8px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top}
+  th{color:var(--muted);font-weight:600;font-size:.8rem;text-transform:uppercase;letter-spacing:.04em}
+  .late{color:var(--bad);font-weight:700}.absent{color:var(--bad);font-weight:700}.good{color:var(--ok)}
+  .row{display:flex;gap:10px;flex-wrap:wrap}.row>*{flex:1;min-width:140px}
+  .small{font-size:.85rem;color:var(--muted)}
+  .hidden{display:none!important}
+  @media(max-width:560px){.clock{font-size:2.1rem}th,td{padding:8px 5px;font-size:.84rem}}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <img class="logo" src="/logo.png" alt="SS Capital Prime Empreendimentos">
+  <h1>PONTO ELETRÔNICO</h1>
+  <p class="sub">SS Capital Prime Empreendimentos</p>
+  <div id="msg" class="msg"></div>
+
+  <!-- primeiro acesso -->
+  <section id="setup" class="card hidden">
+    <h2>Primeiro acesso — criar o gestor</h2>
+    <p class="small" style="margin-top:6px">Quem cria aqui vira o gestor do ponto e cadastra a equipe.</p>
+    <label>Nome completo</label><input id="su-name" autocomplete="name">
+    <label>E-mail</label><input id="su-email" type="email" autocomplete="email">
+    <label>Senha (mínimo 12 caracteres)</label><input id="su-pass" type="password" autocomplete="new-password">
+    <div id="su-token-wrap" class="hidden"><label>Token de instalação</label><input id="su-token"></div>
+    <button class="primary" onclick="setup()">Criar gestor e entrar</button>
+  </section>
+
+  <!-- login -->
+  <section id="login" class="card hidden">
+    <h2>Entrar</h2>
+    <label>E-mail</label><input id="li-email" type="email" autocomplete="email">
+    <label>Senha</label><input id="li-pass" type="password" autocomplete="current-password">
+    <button class="primary" onclick="login()">Entrar</button>
+  </section>
+
+  <!-- app -->
+  <main id="app" class="hidden">
+    <div class="top">
+      <div class="who">Olá, <b id="who"></b><br><span id="role"></span></div>
+      <button class="ghost" onclick="logout()">Sair</button>
+    </div>
+
+    <section class="card">
+      <div class="clock" id="clock">--:--:--</div>
+      <div class="date" id="date"></div>
+      <button class="punch" id="punchBtn" onclick="punch()">Bater ponto</button>
+      <div class="today" id="todaySlots"></div>
+    </section>
+
+    <div id="manager" class="hidden">
+      <div class="tabs">
+        <button data-tab="team" class="on" onclick="tab('team')">Equipe hoje</button>
+        <button data-tab="users" onclick="tab('users')">Funcionários</button>
+        <button data-tab="report" onclick="tab('report')">Relatório do mês</button>
+        <button data-tab="audit" onclick="tab('audit')">Correções e auditoria</button>
+      </div>
+
+      <section id="tab-team" class="card"><h2>Equipe hoje</h2><div id="teamTable" style="margin-top:12px"></div></section>
+
+      <section id="tab-users" class="card hidden">
+        <h2>Cadastrar funcionário</h2>
+        <label>Nome completo</label><input id="nu-name">
+        <label>E-mail (login)</label><input id="nu-email" type="email">
+        <label>Senha inicial (mínimo 8 caracteres)</label><input id="nu-pass" type="password">
+        <div class="row">
+          <div><label>Entrada prevista</label><input id="nu-start" type="time" value="08:00"></div>
+          <div><label>Saída prevista</label><input id="nu-end" type="time" value="18:00"></div>
+          <div><label>Tipo</label><select id="nu-role"><option value="employee">Funcionário</option><option value="manager">Gestor</option></select></div>
+        </div>
+        <button class="primary" onclick="createUser()">Cadastrar</button>
+        <h2 style="margin-top:26px">Equipe cadastrada</h2>
+        <div id="usersTable" style="margin-top:12px"></div>
+      </section>
+
+      <section id="tab-report" class="card hidden">
+        <h2>Relatório mensal</h2>
+        <div class="row" style="margin-top:10px">
+          <div><label>Mês</label><input id="rep-month" type="month"></div>
+          <div><label>&nbsp;</label><button class="primary" style="margin-top:0" onclick="loadReport()">Ver relatório</button></div>
+          <div><label>&nbsp;</label><button class="ghost" style="width:100%;padding:14px" onclick="exportCsv()">Baixar CSV</button></div>
+        </div>
+        <div id="reportOut" style="margin-top:16px"></div>
+      </section>
+
+      <section id="tab-audit" class="card hidden">
+        <h2>Correção de batida</h2>
+        <p class="small" style="margin-top:6px">A batida original nunca é apagada nem editada. A correção entra como registro novo, com justificativa, e fica na auditoria.</p>
+        <label>ID da batida (aparece no relatório ao passar o mouse / tocar)</label><input id="cor-punch">
+        <label>Data e hora corrigidas</label><input id="cor-when" type="datetime-local">
+        <label>Justificativa (obrigatória)</label><input id="cor-why" placeholder="Ex.: esqueceu de bater a volta do almoço">
+        <button class="primary" onclick="correct()">Registrar correção</button>
+        <h2 style="margin-top:26px">Trilha de auditoria</h2>
+        <div id="auditOut" style="margin-top:12px"></div>
+      </section>
+    </div>
+
+    <section class="card" id="myReportCard">
+      <h2>Meu mês</h2>
+      <div class="row" style="margin-top:10px">
+        <div><label>Mês</label><input id="my-month" type="month"></div>
+        <div><label>&nbsp;</label><button class="primary" style="margin-top:0" onclick="loadMyReport()">Ver meu relatório</button></div>
+      </div>
+      <div id="myReportOut" style="margin-top:16px"></div>
+    </section>
+  </main>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+let state = null;
+
+function showMsg(text, ok) {
+  const m = $('msg'); m.textContent = text; m.className = 'msg ' + (ok ? 'ok' : 'err');
+  if (ok) setTimeout(() => { m.className = 'msg'; }, 5000);
+  window.scrollTo({ top: 0, behavior: 'smooth' });
+}
+async function api(path, options = {}) {
+  const res = await fetch(path, { headers: { 'Content-Type': 'application/json', 'X-Ponto': '1' }, ...options });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || 'Algo deu errado. Tente de novo.');
+  return data;
+}
+const post = (path, body) => api(path, { method: 'POST', body: JSON.stringify(body || {}) });
+
+async function load() {
+  state = await api('/api/state');
+  $('setup').classList.toggle('hidden', !state.needsSetup);
+  $('su-token-wrap').classList.toggle('hidden', !state.setupTokenRequired);
+  $('login').classList.toggle('hidden', state.needsSetup || !!state.me);
+  $('app').classList.toggle('hidden', !state.me);
+  if (state.me) renderApp();
+}
+function renderApp() {
+  $('who').textContent = state.me.name;
+  $('role').textContent = state.me.role === 'manager' ? 'Gestor' : 'Funcionário';
+  const btn = $('punchBtn');
+  if (state.nextPunch) { btn.disabled = false; btn.textContent = 'Bater ' + state.nextPunchLabel.toLowerCase(); }
+  else { btn.disabled = true; btn.textContent = 'Pontos de hoje completos ✓'; }
+  const labels = { entrada: 'Entrada', saida_almoco: 'Saída almoço', volta_almoco: 'Volta almoço', saida: 'Saída' };
+  $('todaySlots').innerHTML = Object.keys(labels).map(type => {
+    const p = (state.today.punches || []).find(x => x.type === type);
+    return `<div class="slot ${p ? 'done' : ''}"><small>${labels[type]}</small><b>${p ? p.time : '--:--'}</b></div>`;
+  }).join('');
+  const month = state.serverNow.date.slice(0, 7);
+  $('my-month').value = month; $('rep-month').value = month;
+  const isManager = state.me.role === 'manager';
+  $('manager').classList.toggle('hidden', !isManager);
+  if (isManager) { loadTeam(); loadUsers(); }
+}
+function tick() {
+  const now = new Date();
+  $('clock').textContent = now.toLocaleTimeString('pt-BR', { timeZone: 'America/Belem' });
+  $('date').textContent = now.toLocaleDateString('pt-BR', { timeZone: 'America/Belem', weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' });
+}
+setInterval(tick, 1000); tick();
+
+async function setup() {
+  try { await post('/api/setup', { name: $('su-name').value, email: $('su-email').value, password: $('su-pass').value, token: $('su-token').value }); await load(); }
+  catch (e) { showMsg(e.message); }
+}
+async function login() {
+  try { await post('/api/login', { email: $('li-email').value, password: $('li-pass').value }); await load(); }
+  catch (e) { showMsg(e.message); }
+}
+async function logout() { await post('/api/logout'); location.reload(); }
+async function punch() {
+  try {
+    const r = await post('/api/punch');
+    showMsg(`${r.punch.label} registrada às ${r.punch.time}. Bom trabalho!`, true);
+    await load();
+  } catch (e) { showMsg(e.message); }
+}
+function tab(name) {
+  document.querySelectorAll('.tabs button').forEach(b => b.classList.toggle('on', b.dataset.tab === name));
+  ['team', 'users', 'report', 'audit'].forEach(t => $('tab-' + t).classList.toggle('hidden', t !== name));
+  if (name === 'team') loadTeam();
+  if (name === 'users') loadUsers();
+  if (name === 'audit') loadAudit();
+}
+async function loadTeam() {
+  try {
+    const r = await api('/api/today');
+    $('teamTable').innerHTML = '<table><tr><th>Funcionário</th><th>Batidas</th><th>Horas</th><th>Situação</th></tr>' +
+      r.rows.map(row => {
+        const times = row.punches.map(p => p.time).join(' · ') || '—';
+        const sit = !row.punches.length ? '<span class="absent">Sem batida</span>'
+          : row.lateMinutes ? `<span class="late">Atraso ${row.lateMinutes} min</span>` : '<span class="good">No horário</span>';
+        return `<tr><td><b>${esc(row.user.name)}</b><br><span class="small">${esc(row.user.scheduleStart)}–${esc(row.user.scheduleEnd)}</span></td><td>${times}</td><td>${row.worked}</td><td>${sit}</td></tr>`;
+      }).join('') + '</table>';
+  } catch (e) { showMsg(e.message); }
+}
+async function loadUsers() {
+  try {
+    const r = await api('/api/users');
+    $('usersTable').innerHTML = '<table><tr><th>Nome</th><th>Horário</th><th>Tipo</th><th></th></tr>' +
+      r.users.map(u => `<tr><td><b>${esc(u.name)}</b><br><span class="small">${esc(u.email)}${u.active ? '' : ' · desativado'}</span></td>
+        <td>${esc(u.scheduleStart)}–${esc(u.scheduleEnd)}</td><td>${u.role === 'manager' ? 'Gestor' : 'Funcionário'}</td>
+        <td><button class="ghost" onclick="toggleUser('${u.id}')">${u.active ? 'Desativar' : 'Ativar'}</button></td></tr>`).join('') + '</table>';
+  } catch (e) { showMsg(e.message); }
+}
+async function createUser() {
+  try {
+    await post('/api/users', { name: $('nu-name').value, email: $('nu-email').value, password: $('nu-pass').value,
+      scheduleStart: $('nu-start').value, scheduleEnd: $('nu-end').value, role: $('nu-role').value });
+    showMsg('Funcionário cadastrado. Passe o e-mail e a senha inicial para ele.', true);
+    $('nu-name').value = $('nu-email').value = $('nu-pass').value = '';
+    loadUsers(); loadTeam();
+  } catch (e) { showMsg(e.message); }
+}
+async function toggleUser(userId) {
+  try { await post('/api/users/toggle', { userId }); loadUsers(); loadTeam(); }
+  catch (e) { showMsg(e.message); }
+}
+function reportHtml(report) {
+  const t = report.totals;
+  const rows = report.days.filter(d => d.isWorkday || d.punches.length).map(d => {
+    const byType = type => { const p = d.punches.find(x => x.type === type); return p ? `<span title="ID ${p.id}${p.corrected ? ' (corrigida)' : ''}">${p.time}${p.corrected ? '*' : ''}</span>` : '—'; };
+    return `<tr><td>${d.date.slice(8)}/${d.date.slice(5, 7)}</td><td>${byType('entrada')}</td><td>${byType('saida_almoco')}</td>
+      <td>${byType('volta_almoco')}</td><td>${byType('saida')}</td><td>${d.worked}</td>
+      <td>${d.absent ? '<span class="absent">FALTA</span>' : d.lateMinutes ? `<span class="late">${d.lateMinutes} min</span>` : ''}</td></tr>`;
+  }).join('');
+  return `<h3 style="margin:14px 0 6px">${esc(report.user.name)}</h3>
+    <p class="small">Horas no mês: <b>${t.worked}</b> · Dias presentes: <b>${t.presentDays}</b> · Atrasos: <b>${t.lateMinutes} min</b> · Faltas: <b>${t.absences}</b></p>
+    <div style="overflow-x:auto"><table><tr><th>Dia</th><th>Entrada</th><th>Almoço</th><th>Volta</th><th>Saída</th><th>Horas</th><th></th></tr>${rows}</table></div>
+    <p class="small">* batida corrigida com justificativa (original preservada na auditoria).</p>`;
+}
+async function loadReport() {
+  try {
+    const r = await api('/api/report?month=' + encodeURIComponent($('rep-month').value));
+    $('reportOut').innerHTML = r.reports.map(reportHtml).join('');
+  } catch (e) { showMsg(e.message); }
+}
+async function loadMyReport() {
+  try {
+    const r = await api('/api/report?month=' + encodeURIComponent($('my-month').value));
+    $('myReportOut').innerHTML = r.reports.map(reportHtml).join('');
+  } catch (e) { showMsg(e.message); }
+}
+function exportCsv() { location.href = '/api/export.csv?month=' + encodeURIComponent($('rep-month').value); }
+async function correct() {
+  try {
+    await post('/api/corrections', { punchId: $('cor-punch').value.trim(),
+      correctedAt: new Date($('cor-when').value).toISOString(), justification: $('cor-why').value });
+    showMsg('Correção registrada com justificativa. A batida original continua guardada.', true);
+    loadAudit(); loadTeam();
+  } catch (e) { showMsg(e.message); }
+}
+async function loadAudit() {
+  try {
+    const r = await api('/api/audit');
+    $('auditOut').innerHTML = '<table><tr><th>Quando</th><th>Registro</th></tr>' +
+      r.audit.map(a => `<tr><td class="small">${new Date(a.at).toLocaleString('pt-BR', { timeZone: 'America/Belem' })}</td><td>${esc(a.detail)}</td></tr>`).join('') + '</table>';
+  } catch (e) { showMsg(e.message); }
+}
+load().catch(e => showMsg(e.message));
+</script>
+</body>
+</html>
