@@ -259,6 +259,14 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
     fs.rmSync(dataDir, { recursive: true, force: true });
   }
 
+  /* câmera normal, sem espelho: o iOS espelha a frontal sozinho, então a
+     página desfaz só no iOS (prévia e foto salva); o caminho reserva do
+     seletor de foto não inverte nada. */
+  const page = fs.readFileSync(path.join(__dirname, '..', 'public', 'index.html'), 'utf8');
+  check('câmera: desfaz o espelho do iOS na prévia', page.includes("classList.toggle('unmirror', IS_IOS)") && page.includes('video.unmirror{transform:scaleX(-1)}'));
+  check('câmera: foto salva desfaz o espelho do iOS', page.includes('video.videoHeight, IS_IOS)'));
+  check('câmera: seletor de foto reserva sem inversão', page.includes('shrinkToDataUrl(img, img.naturalWidth, img.naturalHeight)'));
+
   console.log(`\n${passed} testes aprovados, ${failed} falhas`);
   process.exit(failed ? 1 : 0);
 })();

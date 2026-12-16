@@ -46,6 +46,9 @@
   .cam-wrap{position:fixed;inset:0;background:rgba(2,8,18,.94);z-index:50;display:flex;align-items:center;justify-content:center;padding:16px}
   .cam-box{width:min(480px,100%);background:var(--card);border:1px solid var(--line);border-radius:18px;padding:18px;text-align:center}
   .cam-box video,.cam-box img.preview{width:100%;border-radius:14px;background:#000;aspect-ratio:3/4;object-fit:cover}
+  /* Safari/iOS espelha sozinho a câmera frontal; esta classe desfaz o espelho
+     só nesse caso, deixando a prévia como câmera normal (sem inversão). */
+  .cam-box video.unmirror{transform:scaleX(-1)}
   .cam-actions{display:flex;gap:10px;margin-top:14px}.cam-actions button{flex:1}
   @media(max-width:560px){.clock{font-size:2.1rem}th,td{padding:8px 5px;font-size:.84rem}}
 </style>
@@ -256,6 +259,11 @@ async function login() {
 }
 async function logout() { await post('/api/logout'); location.reload(); }
 let camStream = null, capturedPhoto = null, punchLocation = null;
+/* No iPhone/iPad o Safari entrega a câmera frontal espelhada (prévia e quadro
+   capturado). Detectamos o iOS para desfazer esse espelho e deixar a câmera
+   normal; nos outros aparelhos o fluxo já é normal e nada muda. */
+const IS_IOS = /iP(hone|ad|od)/.test(navigator.userAgent) ||
+  (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
 function getLocation() {
   return new Promise((resolve, reject) => {
     if (!navigator.geolocation) return reject(new Error('Este aparelho não tem geolocalização.')) ;
@@ -276,6 +284,7 @@ async function punch() {
   $('camModal').classList.remove('hidden');
   try {
     camStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user' }, audio: false });
+    $('camVideo').classList.toggle('unmirror', IS_IOS);
     $('camVideo').srcObject = camStream;
   } catch (e) {
     $('camVideo').classList.add('hidden'); $('camShoot').classList.add('hidden');
@@ -284,11 +293,15 @@ async function punch() {
 }
 function stopCamera() { if (camStream) { camStream.getTracks().forEach(t => t.stop()); camStream = null; } }
 function closeCamera() { stopCamera(); $('camModal').classList.add('hidden'); }
-function shrinkToDataUrl(source, width, height) {
+function shrinkToDataUrl(source, width, height, unmirror = false) {
   const scale = Math.min(1, 640 / Math.max(width, height));
   const canvas = $('camCanvas');
   canvas.width = Math.round(width * scale); canvas.height = Math.round(height * scale);
-  canvas.getContext('2d').drawImage(source, 0, 0, canvas.width, canvas.height);
+  const ctx = canvas.getContext('2d');
+  if (unmirror) { /* desfaz o espelho do iOS: foto salva normal, igual à prévia */
+    ctx.translate(canvas.width, 0); ctx.scale(-1, 1);
+  }
+  ctx.drawImage(source, 0, 0, canvas.width, canvas.height);
   return canvas.toDataURL('image/jpeg', 0.82);
 }
 function showCaptured(dataUrl) {
@@ -300,7 +313,7 @@ function showCaptured(dataUrl) {
 function shootPhoto() {
   const video = $('camVideo');
   if (!video.videoWidth) { showMsg('A câmera ainda está abrindo. Aguarde um instante.'); return; }
-  showCaptured(shrinkToDataUrl(video, video.videoWidth, video.videoHeight));
+  showCaptured(shrinkToDataUrl(video, video.videoWidth, video.videoHeight, IS_IOS));
 }
 function retakePhoto() { closeCamera(); punch(); }
 document.addEventListener('change', e => {
