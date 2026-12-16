@@ -1739,6 +1739,103 @@ function parsePunchPhoto(value) {
   return { buffer: buf, mime: isJpeg ? 'image/jpeg' : 'image/png', ext: isJpeg ? 'jpg' : 'png' };
 }
 
+/* ---- trava de código de acesso único (ACCESS_CODE) ----
+   Se ACCESS_CODE estiver definida no ambiente, nada abre sem o código:
+   nem tela, nem API. Código correto grava cookie assinado HttpOnly de
+   180 dias. Sem a variável, comportamento atual intacto. O código nunca
+   fica no código-fonte: só no ambiente do servidor. */
+const ACCESS_CODE = typeof process.env.ACCESS_CODE === 'string' ? process.env.ACCESS_CODE.trim() : '';
+const ACCESS_COOKIE = 'ss_access';
+const ACCESS_MAX_AGE = 180 * 86400;
+const accessAttempts = new Map();
+function accessKey() { return crypto.createHash('sha256').update('ss-access:' + ACCESS_CODE).digest(); }
+function accessCookieValue() {
+  const exp = Date.now() + ACCESS_MAX_AGE * 1000;
+  const sig = crypto.createHmac('sha256', accessKey()).update(String(exp)).digest('base64url');
+  return `${exp}.${sig}`;
+}
+function accessCookieOk(req) {
+  if (!ACCESS_CODE) return true;
+  const cookie = req.headers.cookie || '';
+  let value = '';
+  for (const part of cookie.split(';')) {
+    const [name, ...rest] = part.trim().split('=');
+    if (name === ACCESS_COOKIE) value = rest.join('=');
+  }
+  const [exp, sig] = value.split('.');
+  if (!exp || !sig || !(Number(exp) > Date.now())) return false;
+  const expected = crypto.createHmac('sha256', accessKey()).update(exp).digest('base64url');
+  const a = Buffer.from(sig), b = Buffer.from(expected);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+function accessCodeOk(candidate) {
+  if (typeof candidate !== 'string' || !candidate) return false;
+  const a = crypto.createHash('sha256').update(candidate).digest();
+  const b = crypto.createHash('sha256').update(ACCESS_CODE).digest();
+  return crypto.timingSafeEqual(a, b);
+}
+function accessGateHtml(error) {
+  return `<!DOCTYPE html><html lang="pt-BR"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SS Capital Prime — Código de acesso</title>
+<style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#061426;color:#fff;font-family:system-ui,sans-serif;padding:20px;box-sizing:border-box}
+.card{width:min(380px,100%);text-align:center;background:#0d2138;border:1px solid #2d5a78;border-radius:20px;padding:32px 26px}
+.logo{width:min(240px,70vw);margin:0 auto 10px;display:block}
+h1{font-size:22px;margin:8px 0 4px}p{color:#cbe1f5;font-size:15px}
+input{width:100%;box-sizing:border-box;padding:14px;font-size:17px;border-radius:12px;border:1px solid #2d5a78;background:#061426;color:#fff;text-align:center;margin:14px 0}
+button{width:100%;padding:14px;font-size:17px;font-weight:700;border:0;border-radius:12px;background:#d4af37;color:#061426;cursor:pointer}
+.erro{color:#ff9c9c;font-weight:600}</style></head><body>
+<form class="card" method="POST" action="/access-code">
+<img class="logo" src="/logo.png" alt="SS Capital Prime Empreendimentos">
+<h1>Código de acesso</h1><p>Digite o código da empresa para entrar.</p>
+${error ? '<p class="erro">Código incorreto. Tente de novo.</p>' : ''}
+<input name="code" type="password" autocomplete="off" autofocus required placeholder="Código de acesso">
+<button type="submit">Entrar</button></form></body></html>`;
+}
+function readSmallBody(req) {
+  return new Promise((resolve) => {
+    let size = 0; const chunks = [];
+    req.on('data', c => { size += c.length; if (size > 8192) { req.destroy(); resolve(''); } else chunks.push(c); });
+    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    req.on('error', () => resolve(''));
+  });
+}
+/* Retorna true se a requisição foi tratada pela trava. */
+async function accessGate(req, res, pathname) {
+  if (!ACCESS_CODE || accessCookieOk(req)) return false;
+  if (req.method === 'GET' && pathname === '/logo.png') return false;
+  const ip = (req.socket && req.socket.remoteAddress) || 'sem-ip';
+  if (pathname === '/access-code' && req.method === 'POST') {
+    const rec = accessAttempts.get(ip);
+    if (rec && rec.count >= 8 && Date.now() - rec.firstAt < 10 * 60 * 1000) {
+      res.writeHead(429, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+      res.end(accessGateHtml(true)); return true;
+    }
+    const raw = await readSmallBody(req);
+    let candidate = '';
+    try { candidate = JSON.parse(raw).code || ''; } catch { candidate = new URLSearchParams(raw).get('code') || ''; }
+    if (accessCodeOk(candidate)) {
+      accessAttempts.delete(ip);
+      const proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+      const secure = proto === 'https' ? '; Secure' : '';
+      res.writeHead(303, { Location: '/', 'Cache-Control': 'no-store',
+        'Set-Cookie': `${ACCESS_COOKIE}=${accessCookieValue()}; HttpOnly; Path=/; SameSite=Lax; Max-Age=${ACCESS_MAX_AGE}${secure}` });
+      res.end(); return true;
+    }
+    if (!rec || Date.now() - rec.firstAt > 10 * 60 * 1000) accessAttempts.set(ip, { count: 1, firstAt: Date.now() });
+    else rec.count++;
+    res.writeHead(401, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+    res.end(accessGateHtml(true)); return true;
+  }
+  if (pathname.startsWith('/api/')) {
+    res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+    res.end(JSON.stringify({ error: 'Digite o código de acesso da empresa para entrar.', accessCodeRequired: true }));
+    return true;
+  }
+  res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+  res.end(accessGateHtml(false)); return true;
+}
+
 /* ---- HTTP ---- */
 function send(res, status, body, type = 'application/json; charset=utf-8', extra = {}) {
   const data = type.startsWith('application/json') ? JSON.stringify(body) : body;
@@ -1763,6 +1860,7 @@ const server = http.createServer(async (req, res) => {
   try {
     const url = new URL(req.url, 'http://localhost');
     const pathname = url.pathname;
+    if (await accessGate(req, res, pathname)) return;
 
     if (pathname === '/logo.png' && req.method === 'GET') {
       return send(res, 200, LOGO_PNG, 'image/png', { 'Cache-Control': 'public, max-age=86400' });

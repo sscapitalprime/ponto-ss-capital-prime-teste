@@ -221,6 +221,35 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
     const logoRes = await fetch(BASE + '/logo.png');
     const logoBytes = Buffer.from(await logoRes.arrayBuffer());
     check('logo embutida responde como PNG', logoRes.status === 200 && logoRes.headers.get('content-type').includes('image/png') && logoBytes.subarray(0, 4).toString('hex') === '89504e47');
+
+    /* trava de código de acesso (ACCESS_CODE): servidor extra com código de teste */
+    const gateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ponto-gate-'));
+    const gate = spawn(process.execPath, [path.join(__dirname, '..', 'server.js')], {
+      env: { ...process.env, PORT: '3398', PONTO_DATA_DIR: gateDir, ACCESS_CODE: 'codigo-teste-123' },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    try {
+      const G = 'http://127.0.0.1:3398';
+      for (let i = 0; i < 50; i++) { try { const r0 = await fetch(G + '/'); if (r0.ok) break; } catch {} await sleep(100); }
+      let gr = await fetch(G + '/'); let gt = await gr.text();
+      check('com ACCESS_CODE: tela pede o código', gt.includes('Código de acesso') && !gt.includes('PONTO ELETRÔNICO'));
+      gr = await fetch(G + '/api/state');
+      check('com ACCESS_CODE: API bloqueada sem código', gr.status === 401 && (await gr.json()).accessCodeRequired === true);
+      gr = await fetch(G + '/logo.png');
+      check('com ACCESS_CODE: logo da tela do código abre', gr.status === 200);
+      gr = await fetch(G + '/access-code', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: 'code=errado', redirect: 'manual' });
+      check('código errado é recusado sem vazar', gr.status === 401 && !(await gr.text()).includes('codigo-teste-123'));
+      gr = await fetch(G + '/access-code', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: 'code=codigo-teste-123', redirect: 'manual' });
+      const gateCookie = (gr.headers.get('set-cookie') || '').split(';')[0];
+      check('código certo grava cookie HttpOnly de 180 dias', gr.status === 303 && gateCookie.startsWith('ss_access=') && (gr.headers.get('set-cookie') || '').includes('HttpOnly') && (gr.headers.get('set-cookie') || '').includes('Max-Age=15552000'));
+      gr = await fetch(G + '/api/state', { headers: { Cookie: gateCookie } });
+      check('com cookie do código a API abre', gr.status === 200);
+      gr = await fetch(G + '/api/state', { headers: { Cookie: 'ss_access=9999999999999.forjado' } });
+      check('cookie forjado não abre', gr.status === 401);
+      for (let i = 0; i < 9; i++) await fetch(G + '/access-code', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: 'code=errado' + i, redirect: 'manual' });
+      gr = await fetch(G + '/access-code', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: 'code=errado-final', redirect: 'manual' });
+      check('rate limit nas tentativas do código', gr.status === 429);
+    } finally { gate.kill(); fs.rmSync(gateDir, { recursive: true, force: true }); }
   } catch (err) {
     failed++;
     console.log('ERRO inesperado:', err.message);

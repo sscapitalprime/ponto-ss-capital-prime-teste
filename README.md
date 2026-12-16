@@ -72,6 +72,7 @@ Variáveis de ambiente:
 |---|---|
 | `PORT` | Porta do servidor (padrão 3210) |
 | `PONTO_DATA_DIR` | Pasta do banco `db.json` (padrão `./data`) |
+| `ACCESS_CODE` | Se definida, trava o link inteiro com código de acesso único da empresa (mesmo código do CRM): tela de código antes de qualquer tela/API, cookie assinado HttpOnly de 180 dias, rate limit nas tentativas |
 | `PONTO_SETUP_TOKEN` | Se definida, o primeiro acesso exige esse token (trava opcional para o link oficial) |
 
 ## Limites desta versão — ler antes do uso oficial
