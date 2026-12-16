@@ -9,6 +9,8 @@ const path = require('path');
 const PORT = 3399;
 const BASE = `http://127.0.0.1:${PORT}`;
 const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ponto-ss-test-'));
+process.env.PONTO_DATA_DIR = dataDir;
+const { weeklyLimitMinutes, normalizeRestDays } = require('../server.js');
 let passed = 0, failed = 0;
 
 function check(name, cond, extra = '') {
@@ -44,6 +46,9 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
     }
 
     console.log('Ponto SS Capital Prime — testes');
+    check('limite semanal é 42h até 15/12/2027', weeklyLimitMinutes('2027-12-15') === 42 * 60);
+    check('limite semanal é 40h a partir de 16/12/2027', weeklyLimitMinutes('2027-12-16') === 40 * 60);
+    check('escala 5x2 exige exatamente 2 folgas', normalizeRestDays([0, 6]).join() === '0,6' && normalizeRestDays([0]) === null && normalizeRestDays([1, 1]) === null);
 
     let r = await req('GET', '/api/state');
     check('estado inicial pede setup', r.json.needsSetup === true);
@@ -60,9 +65,18 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
     r = await req('POST', '/api/setup', { body: { name: 'Outro', email: 'outro@teste.com', password: 'senha-do-outro-123' } });
     check('segundo setup é bloqueado', r.status === 409);
 
-    r = await req('POST', '/api/users', { cookie: managerCookie, body: { name: 'Vendedora Teste', email: 'vendedora@teste.com', password: 'senha-inicial-1', scheduleStart: '08:00', scheduleEnd: '18:00' } });
+    r = await req('POST', '/api/users', { cookie: managerCookie, body: { name: 'Vendedora Teste', email: 'vendedora@teste.com', password: 'senha-inicial-1', scheduleStart: '08:00', scheduleEnd: '18:00', restDays: [0, 6] } });
     check('gestor cadastra funcionário', r.status === 201 && r.json.user.role === 'employee');
     const employeeId = r.json.user.id;
+    check('funcionário nasce na escala 5x2 com 2 folgas', JSON.stringify(r.json.user.restDays) === '[0,6]' && r.json.user.workdays.length === 5);
+    r = await req('POST', '/api/users', { cookie: managerCookie, body: { name: 'Sem Folga', email: 'semfolga@teste.com', password: 'senha-inicial-1', restDays: [6] } });
+    check('cadastro com 1 folga é bloqueado', r.status === 400);
+    r = await req('POST', '/api/users/rest-days', { cookie: managerCookie, body: { userId: employeeId, restDays: [0, 1] } });
+    check('gestor define os 2 dias de folga', r.status === 200 && JSON.stringify(r.json.user.restDays) === '[0,1]');
+    r = await req('POST', '/api/users/rest-days', { cookie: managerCookie, body: { userId: employeeId, restDays: [2, 2] } });
+    check('folgas repetidas são bloqueadas', r.status === 400);
+    r = await req('POST', '/api/users/rest-days', { cookie: managerCookie, body: { userId: employeeId, restDays: [0, 6] } });
+    check('gestor restaura folgas domingo e sábado', r.status === 200);
 
     r = await req('POST', '/api/users', { cookie: managerCookie, body: { name: 'Dup', email: 'vendedora@teste.com', password: 'senha-inicial-1' } });
     check('e-mail duplicado é bloqueado', r.status === 409);
@@ -112,6 +126,15 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
     const corrected = r.json.reports[0].days.flatMap(d => d.punches).find(p => p.id === entradaId);
     check('relatório marca batida corrigida', corrected && corrected.corrected === true);
 
+    r = await req('POST', '/api/corrections', { cookie: managerCookie, body: { punchId: entradaId, correctedAt: new Date(Date.now() - 50 * 3600e3).toISOString(), justification: 'Teste de alerta de jornada semanal' } });
+    check('correção para teste de horas extras registrada', r.status === 201);
+    r = await req('GET', '/api/report?userId=' + employeeId, { cookie: managerCookie });
+    const rep = r.json.reports[0];
+    check('relatório traz dias trabalhados e folgas', rep.totals.workedDays >= 1 && rep.totals.restDays >= 8 && rep.totals.scheduledWorkDays >= 20);
+    check('relatório traz horas por semana', Array.isArray(rep.weeks) && rep.weeks.length >= 4 && rep.weeks.every(w => w.limitMinutes === 42 * 60 || w.limitMinutes === 40 * 60));
+    check('semana acima do limite gera alerta e hora extra', rep.totals.weeksOverLimit >= 1 && rep.totals.overtimeMinutes > 0 && rep.weeks.some(w => w.overLimit));
+    check('dias de folga marcados no relatório', rep.days.some(d => d.isRestDay) && rep.days.filter(d => d.isRestDay).every(d => !d.absent));
+
     r = await req('GET', '/api/audit', { cookie: managerCookie });
     check('auditoria registra a correção', r.json.audit.some(a => a.action === 'correction'));
     check('auditoria registra as batidas', r.json.audit.filter(a => a.action === 'punch').length === 4);
@@ -119,6 +142,9 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
     r = await req('GET', '/api/export.csv', { cookie: managerCookie });
     check('CSV exporta com cabeçalho', r.status === 200 && r.text.includes('funcionario;email;data'));
     check('CSV contém a funcionária', r.text.includes('vendedora@teste.com'));
+    check('CSV traz resumo para o contador', r.text.includes('RESUMO DO MÊS PARA O CONTADOR') && r.text.includes('dias_trabalhados') && r.text.includes('horas_extras_semana'));
+    check('CSV traz horas por semana e alerta', r.text.includes('HORAS POR SEMANA') && r.text.includes('ACIMA DO LIMITE'));
+    check('CSV marca folgas', r.text.includes('FOLGA') && r.text.includes('domingo e sábado'));
     r = await req('GET', '/api/export.csv', { cookie: empCookie });
     check('funcionário não exporta CSV', r.status === 403);
 
@@ -133,10 +159,13 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
     const dbFile = JSON.parse(fs.readFileSync(path.join(dataDir, 'db.json'), 'utf8'));
     check('batidas originais continuam no banco (4)', dbFile.punches.length === 4);
     check('senha gravada com hash scrypt', dbFile.users.every(u => u.passwordHash.startsWith('scrypt$')));
-    check('correção guardada separada da batida', dbFile.corrections.length === 1);
+    check('correções guardadas separadas da batida', dbFile.corrections.length === 2);
 
     r = await req('GET', '/');
     check('página inicial carrega', r.status === 200 && r.text.includes('PONTO ELETRÔNICO'));
+    const logoRes = await fetch(BASE + '/logo.png');
+    const logoBytes = Buffer.from(await logoRes.arrayBuffer());
+    check('logo embutida responde como PNG', logoRes.status === 200 && logoRes.headers.get('content-type').includes('image/png') && logoBytes.subarray(0, 4).toString('hex') === '89504e47');
   } catch (err) {
     failed++;
     console.log('ERRO inesperado:', err.message);

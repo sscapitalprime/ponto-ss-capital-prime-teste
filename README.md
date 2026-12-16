@@ -9,16 +9,28 @@ Node puro, zero dependências — mesmo padrão do CRM.
 
 - **Primeiro acesso:** quem entra primeiro cria a conta de gestor (senha mínima de 12 caracteres).
 - **Gestor cadastra funcionários** com e-mail de login, senha inicial, horário previsto
-  de entrada/saída e tipo (funcionário ou gestor). Pode desativar/ativar sem apagar histórico.
+  de entrada/saída, tipo (funcionário ou gestor) e os **2 dias de folga da escala 5x2**
+  (padrão domingo e sábado; pode alterar depois, com registro em auditoria).
+  Pode desativar/ativar sem apagar histórico.
 - **Bater ponto** pelo celular ou computador: entrada → saída para o almoço → volta → saída,
   sempre nessa ordem, com **data e hora do servidor** (o funcionário não escolhe a hora).
 - **Registro imutável:** batida não pode ser editada nem apagada — não existe essa função.
   Correção só pelo gestor, como **registro novo com justificativa obrigatória**; a batida
   original continua guardada e o relatório marca a corrigida com `*`.
 - **Trilha de auditoria:** login, batidas, cadastro, correção e exportação ficam registrados.
-- **Relatório mensal** por funcionário: batidas do dia, horas trabalhadas, atrasos
-  (tolerância de 5 minutos na entrada) e faltas em dias úteis (seg–sex por padrão).
-- **Exportação CSV** do mês (abre no Excel) para conferir/fechar a folha.
+- **Escala 5x2:** dois dias de repouso por semana por funcionário, definidos pelo gestor.
+  Jornada máxima semanal considerada: **42h até 15/12/2027** e **40h a partir de
+  16/12/2027**. Semana de segunda a domingo; numa semana que cruza a virada, vale o
+  limite vigente no domingo.
+- **Relatório mensal para o contador** por funcionário: dias trabalhados, dias previstos,
+  folgas no mês, batidas do dia, horas trabalhadas, **horas por semana com alerta
+  "ACIMA DO LIMITE"**, horas extras semanais (acima do limite), atrasos
+  (tolerância de 5 minutos na entrada) e faltas nos dias previstos de trabalho.
+- **Exportação CSV completa** do mês (abre no Excel) para o contador, em três blocos:
+  batidas do mês (com FOLGA/TRABALHO), resumo do mês e horas por semana com alerta.
+- **Logo embutida em base64 no `server.js`** (rota `/logo.png`), porque o push pelo
+  conector não sobe binário. Para trocar a logo, regenere o bloco marcado a partir de
+  `public/logo.png`.
 - Senhas com hash **scrypt**, sessão por cookie HttpOnly, bloqueio após tentativas
   repetidas de login, visual preto/dourado/azul-marinho da SS, leve no celular.
 
@@ -55,7 +67,7 @@ Variáveis de ambiente:
   com o contador e/ou advogado trabalhista** da empresa: enquadramento do sistema,
   acordo/convenção coletiva, regras de tolerância, banco de horas, horas extras,
   adicional noturno, atestados e faltas justificadas (ainda não tratados aqui).
-- Faltas aqui = dia útil sem batida. **Atestado médico e justificativa de falta**
+- Faltas aqui = dia previsto de trabalho (fora das 2 folgas) sem batida. **Atestado médico e justificativa de falta**
   ainda não têm tela própria (hoje, só via correção/auditoria do gestor).
 - Banco em arquivo JSON local: serve para teste e equipe pequena com **instância única**.
   Para o oficial, migrar para banco persistente (ex.: Postgres) com backup externo testado.

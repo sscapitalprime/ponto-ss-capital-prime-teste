@@ -105,13 +105,19 @@
           <div><label>Saída prevista</label><input id="nu-end" type="time" value="18:00"></div>
           <div><label>Tipo</label><select id="nu-role"><option value="employee">Funcionário</option><option value="manager">Gestor</option></select></div>
         </div>
+        <label>Folgas na escala 5x2 (2 dias de repouso por semana)</label>
+        <div class="row">
+          <div><select id="nu-rest1"></select></div>
+          <div><select id="nu-rest2"></select></div>
+        </div>
         <button class="primary" onclick="createUser()">Cadastrar</button>
         <h2 style="margin-top:26px">Equipe cadastrada</h2>
         <div id="usersTable" style="margin-top:12px"></div>
       </section>
 
       <section id="tab-report" class="card hidden">
-        <h2>Relatório mensal</h2>
+        <h2>Relatório mensal para o contador</h2>
+        <p class="small" style="margin-top:6px">Escala 5x2: dois dias de folga por semana. Alerta quando a semana passa de 42h (40h a partir de 16/12/2027).</p>
         <div class="row" style="margin-top:10px">
           <div><label>Mês</label><input id="rep-month" type="month"></div>
           <div><label>&nbsp;</label><button class="primary" style="margin-top:0" onclick="loadReport()">Ver relatório</button></div>
@@ -145,6 +151,7 @@
 
 <script>
 const $ = id => document.getElementById(id);
+const WEEKDAYS = ['Domingo','Segunda-feira','Terça-feira','Quarta-feira','Quinta-feira','Sexta-feira','Sábado'];
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 let state = null;
 
@@ -169,6 +176,12 @@ async function load() {
   $('app').classList.toggle('hidden', !state.me);
   if (state.me) renderApp();
 }
+function fillRestSelects() {
+  const options = selected => WEEKDAYS.map((label, day) => `<option value="${day}" ${day === selected ? 'selected' : ''}>${label}</option>`).join('');
+  $('nu-rest1').innerHTML = options(0);
+  $('nu-rest2').innerHTML = options(6);
+}
+fillRestSelects();
 function renderApp() {
   $('who').textContent = state.me.name;
   $('role').textContent = state.me.role === 'manager' ? 'Gestor' : 'Funcionário';
@@ -231,18 +244,31 @@ async function loadTeam() {
 async function loadUsers() {
   try {
     const r = await api('/api/users');
-    $('usersTable').innerHTML = '<table><tr><th>Nome</th><th>Horário</th><th>Tipo</th><th></th></tr>' +
-      r.users.map(u => `<tr><td><b>${esc(u.name)}</b><br><span class="small">${esc(u.email)}${u.active ? '' : ' · desativado'}</span></td>
-        <td>${esc(u.scheduleStart)}–${esc(u.scheduleEnd)}</td><td>${u.role === 'manager' ? 'Gestor' : 'Funcionário'}</td>
-        <td><button class="ghost" onclick="toggleUser('${u.id}')">${u.active ? 'Desativar' : 'Ativar'}</button></td></tr>`).join('') + '</table>';
+    const options = selected => WEEKDAYS.map((label, day) => `<option value="${day}" ${day === selected ? 'selected' : ''}>${label}</option>`).join('');
+    $('usersTable').innerHTML = '<table><tr><th>Nome</th><th>Horário</th><th>Folgas 5x2</th><th></th></tr>' +
+      r.users.map(u => `<tr><td><b>${esc(u.name)}</b><br><span class="small">${esc(u.email)} · ${u.role === 'manager' ? 'Gestor' : 'Funcionário'}${u.active ? '' : ' · desativado'}</span></td>
+        <td>${esc(u.scheduleStart)}–${esc(u.scheduleEnd)}</td>
+        <td><div class="row"><select id="rest1-${u.id}">${options(u.restDays[0])}</select><select id="rest2-${u.id}">${options(u.restDays[1])}</select></div></td>
+        <td><button class="ghost" onclick="saveRestDays('${u.id}')">Salvar folgas</button><br><br><button class="ghost" onclick="toggleUser('${u.id}')">${u.active ? 'Desativar' : 'Ativar'}</button></td></tr>`).join('') + '</table>';
   } catch (e) { showMsg(e.message); }
 }
 async function createUser() {
   try {
+    const restDays = [Number($('nu-rest1').value), Number($('nu-rest2').value)];
+    if (restDays[0] === restDays[1]) throw new Error('Escolha 2 dias de folga diferentes para a escala 5x2.');
     await post('/api/users', { name: $('nu-name').value, email: $('nu-email').value, password: $('nu-pass').value,
-      scheduleStart: $('nu-start').value, scheduleEnd: $('nu-end').value, role: $('nu-role').value });
+      scheduleStart: $('nu-start').value, scheduleEnd: $('nu-end').value, role: $('nu-role').value, restDays });
     showMsg('Funcionário cadastrado. Passe o e-mail e a senha inicial para ele.', true);
     $('nu-name').value = $('nu-email').value = $('nu-pass').value = '';
+    loadUsers(); loadTeam();
+  } catch (e) { showMsg(e.message); }
+}
+async function saveRestDays(userId) {
+  try {
+    const restDays = [Number($('rest1-' + userId).value), Number($('rest2-' + userId).value)];
+    if (restDays[0] === restDays[1]) throw new Error('Escolha 2 dias de folga diferentes para a escala 5x2.');
+    await post('/api/users/rest-days', { userId, restDays });
+    showMsg('Folgas atualizadas na escala 5x2.', true);
     loadUsers(); loadTeam();
   } catch (e) { showMsg(e.message); }
 }
@@ -252,14 +278,21 @@ async function toggleUser(userId) {
 }
 function reportHtml(report) {
   const t = report.totals;
-  const rows = report.days.filter(d => d.isWorkday || d.punches.length).map(d => {
+  const rows = report.days.map(d => {
     const byType = type => { const p = d.punches.find(x => x.type === type); return p ? `<span title="ID ${p.id}${p.corrected ? ' (corrigida)' : ''}">${p.time}${p.corrected ? '*' : ''}</span>` : '—'; };
-    return `<tr><td>${d.date.slice(8)}/${d.date.slice(5, 7)}</td><td>${byType('entrada')}</td><td>${byType('saida_almoco')}</td>
-      <td>${byType('volta_almoco')}</td><td>${byType('saida')}</td><td>${d.worked}</td>
-      <td>${d.absent ? '<span class="absent">FALTA</span>' : d.lateMinutes ? `<span class="late">${d.lateMinutes} min</span>` : ''}</td></tr>`;
+    const status = d.isRestDay ? '<span class="good">FOLGA</span>'
+      : d.absent ? '<span class="absent">FALTA</span>'
+      : d.lateMinutes ? `<span class="late">${d.lateMinutes} min</span>` : '';
+    return `<tr><td>${d.date.slice(8)}/${d.date.slice(5, 7)}<br><span class="small">${esc(d.weekdayLabel)}</span></td><td>${byType('entrada')}</td><td>${byType('saida_almoco')}</td>
+      <td>${byType('volta_almoco')}</td><td>${byType('saida')}</td><td>${d.worked}</td><td>${status}</td></tr>`;
   }).join('');
+  const weekRows = report.weeks.map(w => `<tr><td>${w.start.slice(8)}/${w.start.slice(5, 7)} a ${w.end.slice(8)}/${w.end.slice(5, 7)}</td>
+    <td>${w.worked}</td><td>${w.limit}</td><td>${w.overtime}</td>
+    <td>${w.overLimit ? '<span class="absent">ACIMA DO LIMITE</span>' : '<span class="good">OK</span>'}</td></tr>`).join('');
   return `<h3 style="margin:14px 0 6px">${esc(report.user.name)}</h3>
-    <p class="small">Horas no mês: <b>${t.worked}</b> · Dias presentes: <b>${t.presentDays}</b> · Atrasos: <b>${t.lateMinutes} min</b> · Faltas: <b>${t.absences}</b></p>
+    <p class="small">Folgas: <b>${esc(report.user.restDayLabels.join(' e '))}</b> · Dias trabalhados: <b>${t.workedDays}</b> de ${t.scheduledWorkDays} previstos · Folgas no mês: <b>${t.restDays}</b> · Faltas: <b>${t.absences}</b></p>
+    <p class="small">Horas no mês: <b>${t.worked}</b> · Horas extras na semana: <b>${t.overtime}</b> · Atrasos: <b>${t.lateMinutes} min</b>${t.weeksOverLimit ? ` · <span class="absent">${t.weeksOverLimit} semana(s) acima do limite</span>` : ''}</p>
+    <div style="overflow-x:auto"><table><tr><th>Semana</th><th>Horas</th><th>Limite</th><th>Extras</th><th></th></tr>${weekRows}</table></div>
     <div style="overflow-x:auto"><table><tr><th>Dia</th><th>Entrada</th><th>Almoço</th><th>Volta</th><th>Saída</th><th>Horas</th><th></th></tr>${rows}</table></div>
     <p class="small">* batida corrigida com justificativa (original preservada na auditoria).</p>`;
 }
