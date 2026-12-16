@@ -42,6 +42,11 @@
   .row{display:flex;gap:10px;flex-wrap:wrap}.row>*{flex:1;min-width:140px}
   .small{font-size:.85rem;color:var(--muted)}
   .hidden{display:none!important}
+  .photo-thumb{width:44px;height:44px;object-fit:cover;border-radius:8px;border:1px solid var(--line);vertical-align:middle;cursor:pointer}
+  .cam-wrap{position:fixed;inset:0;background:rgba(2,8,18,.94);z-index:50;display:flex;align-items:center;justify-content:center;padding:16px}
+  .cam-box{width:min(480px,100%);background:var(--card);border:1px solid var(--line);border-radius:18px;padding:18px;text-align:center}
+  .cam-box video,.cam-box img.preview{width:100%;border-radius:14px;background:#000;aspect-ratio:3/4;object-fit:cover}
+  .cam-actions{display:flex;gap:10px;margin-top:14px}.cam-actions button{flex:1}
   @media(max-width:560px){.clock{font-size:2.1rem}th,td{padding:8px 5px;font-size:.84rem}}
 </style>
 </head>
@@ -91,6 +96,7 @@
         <button data-tab="users" onclick="tab('users')">Funcionários</button>
         <button data-tab="report" onclick="tab('report')">Relatório do mês</button>
         <button data-tab="audit" onclick="tab('audit')">Correções e auditoria</button>
+        <button data-tab="company" onclick="tab('company')">Empresa</button>
       </div>
 
       <section id="tab-team" class="card"><h2>Equipe hoje</h2><div id="teamTable" style="margin-top:12px"></div></section>
@@ -126,6 +132,19 @@
         <div id="reportOut" style="margin-top:16px"></div>
       </section>
 
+      <section id="tab-company" class="card hidden">
+        <h2>Localização da empresa</h2>
+        <p class="small" style="margin-top:6px">O ponto só pode ser batido dentro da empresa: o celular do funcionário precisa estar dentro do raio abaixo. Fique dentro da empresa e toque em "Usar minha localização atual", ou informe latitude e longitude.</p>
+        <p class="small" id="companyStatus" style="margin-top:10px"></p>
+        <div class="row">
+          <div><label>Latitude</label><input id="co-lat" inputmode="decimal" placeholder="-3.800000"></div>
+          <div><label>Longitude</label><input id="co-lng" inputmode="decimal" placeholder="-49.670000"></div>
+          <div><label>Raio permitido (metros)</label><input id="co-radius" type="number" min="20" max="5000" value="150"></div>
+        </div>
+        <button class="ghost" style="width:100%;padding:14px;margin-top:14px" onclick="useMyLocation()">Usar minha localização atual</button>
+        <button class="primary" onclick="saveCompanyLocation()">Salvar localização da empresa</button>
+      </section>
+
       <section id="tab-audit" class="card hidden">
         <h2>Correção de batida</h2>
         <p class="small" style="margin-top:6px">A batida original nunca é apagada nem editada. A correção entra como registro novo, com justificativa, e fica na auditoria.</p>
@@ -147,6 +166,27 @@
       <div id="myReportOut" style="margin-top:16px"></div>
     </section>
   </main>
+
+  <!-- câmera da batida: foto obrigatória -->
+  <div id="camModal" class="cam-wrap hidden">
+    <div class="cam-box">
+      <h2 id="camTitle">Foto para bater o ponto</h2>
+      <p class="small" style="margin:6px 0 12px">Olhe para a câmera frontal. A foto fica guardada junto com a batida e o gestor pode conferir.</p>
+      <video id="camVideo" autoplay playsinline muted></video>
+      <img id="camPreview" class="preview hidden" alt="Foto capturada">
+      <canvas id="camCanvas" class="hidden"></canvas>
+      <input id="camFile" type="file" accept="image/*" capture="user" class="hidden">
+      <div class="cam-actions">
+        <button class="ghost" onclick="closeCamera()">Cancelar</button>
+        <button class="ghost" id="camFileBtn" onclick="document.getElementById('camFile').click()">Enviar foto</button>
+        <button class="primary" id="camShoot" style="margin-top:0" onclick="shootPhoto()">Tirar foto</button>
+      </div>
+      <div class="cam-actions hidden" id="camConfirmRow">
+        <button class="ghost" onclick="retakePhoto()">Tirar de novo</button>
+        <button class="primary" style="margin-top:0" id="camConfirm" onclick="confirmPunch()">Confirmar ponto</button>
+      </div>
+    </div>
+  </div>
 </div>
 
 <script>
@@ -191,7 +231,7 @@ function renderApp() {
   const labels = { entrada: 'Entrada', saida_almoco: 'Saída almoço', volta_almoco: 'Volta almoço', saida: 'Saída' };
   $('todaySlots').innerHTML = Object.keys(labels).map(type => {
     const p = (state.today.punches || []).find(x => x.type === type);
-    return `<div class="slot ${p ? 'done' : ''}"><small>${labels[type]}</small><b>${p ? p.time : '--:--'}</b></div>`;
+    return `<div class="slot ${p ? 'done' : ''}"><small>${labels[type]}</small><b>${p ? p.time : '--:--'}</b>${p && p.hasPhoto ? `<br><img class="photo-thumb" src="${p.photoUrl}" alt="Foto da batida" onclick="window.open('${p.photoUrl}','_blank')">` : ''}</div>`;
   }).join('');
   const month = state.serverNow.date.slice(0, 7);
   $('my-month').value = month; $('rep-month').value = month;
@@ -215,26 +255,116 @@ async function login() {
   catch (e) { showMsg(e.message); }
 }
 async function logout() { await post('/api/logout'); location.reload(); }
+let camStream = null, capturedPhoto = null, punchLocation = null;
+function getLocation() {
+  return new Promise((resolve, reject) => {
+    if (!navigator.geolocation) return reject(new Error('Este aparelho não tem geolocalização. O ponto só pode ser batido dentro da empresa, com GPS ativo.'));
+    navigator.geolocation.getCurrentPosition(
+      pos => resolve({ latitude: pos.coords.latitude, longitude: pos.coords.longitude, accuracy: pos.coords.accuracy }),
+      () => reject(new Error('Localização obrigatória: permita o acesso à localização do celular e tente de novo dentro da empresa.')),
+      { enableHighAccuracy: true, timeout: 15000, maximumAge: 30000 });
+  });
+}
 async function punch() {
+  if (!state.companyLocationConfigured) {
+    showMsg(state.me.role === 'manager'
+      ? 'Configure a localização da empresa na aba Empresa para liberar as batidas.'
+      : 'A localização da empresa ainda não foi configurada pelo gestor. Fale com o gestor para liberar a batida de ponto.');
+    return;
+  }
+  try { punchLocation = await getLocation(); }
+  catch (e) { showMsg(e.message); return; }
+  capturedPhoto = null;
+  $('camTitle').textContent = 'Foto para bater ' + (state.nextPunchLabel || 'o ponto').toLowerCase();
+  $('camPreview').classList.add('hidden'); $('camVideo').classList.remove('hidden');
+  $('camConfirmRow').classList.add('hidden'); $('camShoot').classList.remove('hidden'); $('camFileBtn').classList.remove('hidden');
+  $('camModal').classList.remove('hidden');
   try {
-    const r = await post('/api/punch');
-    showMsg(`${r.punch.label} registrada às ${r.punch.time}. Bom trabalho!`, true);
+    camStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user' }, audio: false });
+    $('camVideo').srcObject = camStream;
+  } catch (e) {
+    $('camVideo').classList.add('hidden'); $('camShoot').classList.add('hidden');
+    showMsg('Não consegui abrir a câmera. Toque em "Enviar foto" e tire a foto pela câmera do celular.');
+  }
+}
+function stopCamera() { if (camStream) { camStream.getTracks().forEach(t => t.stop()); camStream = null; } }
+function closeCamera() { stopCamera(); $('camModal').classList.add('hidden'); }
+function shrinkToDataUrl(source, width, height) {
+  const scale = Math.min(1, 640 / Math.max(width, height));
+  const canvas = $('camCanvas');
+  canvas.width = Math.round(width * scale); canvas.height = Math.round(height * scale);
+  canvas.getContext('2d').drawImage(source, 0, 0, canvas.width, canvas.height);
+  return canvas.toDataURL('image/jpeg', 0.82);
+}
+function showCaptured(dataUrl) {
+  capturedPhoto = dataUrl;
+  $('camPreview').src = dataUrl; $('camPreview').classList.remove('hidden');
+  $('camVideo').classList.add('hidden'); $('camShoot').classList.add('hidden'); $('camFileBtn').classList.add('hidden');
+  $('camConfirmRow').classList.remove('hidden'); stopCamera();
+}
+function shootPhoto() {
+  const video = $('camVideo');
+  if (!video.videoWidth) { showMsg('A câmera ainda está abrindo. Aguarde um instante.'); return; }
+  showCaptured(shrinkToDataUrl(video, video.videoWidth, video.videoHeight));
+}
+function retakePhoto() { closeCamera(); punch(); }
+document.addEventListener('change', e => {
+  if (e.target.id !== 'camFile' || !e.target.files[0]) return;
+  const img = new Image();
+  img.onload = () => { showCaptured(shrinkToDataUrl(img, img.naturalWidth, img.naturalHeight)); URL.revokeObjectURL(img.src); };
+  img.src = URL.createObjectURL(e.target.files[0]);
+});
+async function confirmPunch() {
+  if (!capturedPhoto) { showMsg('Foto obrigatória: tire uma foto para bater o ponto.'); return; }
+  $('camConfirm').disabled = true;
+  try {
+    const r = await post('/api/punch', { photo: capturedPhoto, location: punchLocation });
+    closeCamera();
+    showMsg(`${r.punch.label} registrada às ${r.punch.time}, com foto, a ${r.punch.distanceMeters} m da empresa. Bom trabalho!`, true);
     await load();
-  } catch (e) { showMsg(e.message); }
+  } catch (e) { closeCamera(); showMsg(e.message); }
+  $('camConfirm').disabled = false;
 }
 function tab(name) {
   document.querySelectorAll('.tabs button').forEach(b => b.classList.toggle('on', b.dataset.tab === name));
-  ['team', 'users', 'report', 'audit'].forEach(t => $('tab-' + t).classList.toggle('hidden', t !== name));
+  ['team', 'users', 'report', 'audit', 'company'].forEach(t => $('tab-' + t).classList.toggle('hidden', t !== name));
   if (name === 'team') loadTeam();
   if (name === 'users') loadUsers();
   if (name === 'audit') loadAudit();
+  if (name === 'company') loadCompanyLocation();
+}
+async function loadCompanyLocation() {
+  try {
+    const r = await api('/api/company-location');
+    const loc = r.companyLocation;
+    $('companyStatus').innerHTML = loc
+      ? `Configurada: <b>${loc.latitude}, ${loc.longitude}</b> · raio de <b>${loc.radiusMeters} m</b>. Batidas fora desse raio são recusadas.`
+      : '<span class="absent">Ainda não configurada:</span> nenhum funcionário consegue bater ponto até você salvar a localização da empresa.';
+    if (loc) { $('co-lat').value = loc.latitude; $('co-lng').value = loc.longitude; $('co-radius').value = loc.radiusMeters; }
+  } catch (e) { showMsg(e.message); }
+}
+async function useMyLocation() {
+  try {
+    const loc = await getLocation();
+    $('co-lat').value = loc.latitude.toFixed(6);
+    $('co-lng').value = loc.longitude.toFixed(6);
+    showMsg('Localização atual preenchida. Confira o raio e toque em salvar.', true);
+  } catch (e) { showMsg(e.message); }
+}
+async function saveCompanyLocation() {
+  try {
+    await post('/api/company-location', { latitude: Number($('co-lat').value), longitude: Number($('co-lng').value),
+      radiusMeters: Number($('co-radius').value || 150) });
+    showMsg('Localização da empresa salva. Agora o ponto só bate dentro do raio configurado.', true);
+    await load(); loadCompanyLocation();
+  } catch (e) { showMsg(e.message); }
 }
 async function loadTeam() {
   try {
     const r = await api('/api/today');
     $('teamTable').innerHTML = '<table><tr><th>Funcionário</th><th>Batidas</th><th>Horas</th><th>Situação</th></tr>' +
       r.rows.map(row => {
-        const times = row.punches.map(p => p.time).join(' · ') || '—';
+        const times = row.punches.map(p => p.time + (p.location ? ` <span class="small">(${p.location.distanceMeters} m)</span>` : '') + (p.hasPhoto ? ` <img class="photo-thumb" src="${p.photoUrl}" alt="Foto" onclick="window.open('${p.photoUrl}','_blank')">` : '')).join('<br>') || '—';
         const sit = !row.punches.length ? '<span class="absent">Sem batida</span>'
           : row.lateMinutes ? `<span class="late">Atraso ${row.lateMinutes} min</span>` : '<span class="good">No horário</span>';
         return `<tr><td><b>${esc(row.user.name)}</b><br><span class="small">${esc(row.user.scheduleStart)}–${esc(row.user.scheduleEnd)}</span></td><td>${times}</td><td>${row.worked}</td><td>${sit}</td></tr>`;
@@ -279,7 +409,7 @@ async function toggleUser(userId) {
 function reportHtml(report) {
   const t = report.totals;
   const rows = report.days.map(d => {
-    const byType = type => { const p = d.punches.find(x => x.type === type); return p ? `<span title="ID ${p.id}${p.corrected ? ' (corrigida)' : ''}">${p.time}${p.corrected ? '*' : ''}</span>` : '—'; };
+    const byType = type => { const p = d.punches.find(x => x.type === type); return p ? `<span title="ID ${p.id}${p.corrected ? ' (corrigida)' : ''}${p.location ? ` · ${p.location.latitude}, ${p.location.longitude}` : ''}">${p.time}${p.corrected ? '*' : ''}</span>${p.location ? `<br><span class="small">${p.location.distanceMeters} m</span>` : ''}${p.hasPhoto ? `<br><img class="photo-thumb" src="${p.photoUrl}" alt="Foto da batida" onclick="window.open('${p.photoUrl}','_blank')">` : ''}` : '—'; };
     const status = d.isRestDay ? '<span class="good">FOLGA</span>'
       : d.absent ? '<span class="absent">FALTA</span>'
       : d.lateMinutes ? `<span class="late">${d.lateMinutes} min</span>` : '';

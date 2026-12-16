@@ -10,7 +10,11 @@ const PORT = 3399;
 const BASE = `http://127.0.0.1:${PORT}`;
 const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ponto-ss-test-'));
 process.env.PONTO_DATA_DIR = dataDir;
-const { weeklyLimitMinutes, normalizeRestDays } = require('../server.js');
+const { weeklyLimitMinutes, normalizeRestDays, parsePunchPhoto, distanceMeters, normalizeCompanyLocation, parsePunchLocation, DEFAULT_RADIUS_METERS } = require('../server.js');
+const PHOTO = 'data:image/jpeg;base64,' + Buffer.concat([Buffer.from([0xff,0xd8,0xff,0xe0]), Buffer.alloc(300, 7), Buffer.from([0xff,0xd9])]).toString('base64');
+const COMPANY = { latitude: -3.8, longitude: -49.67 };
+const NEAR = { latitude: -3.8005, longitude: -49.6705, accuracy: 12 }; // ~78 m
+const FAR = { latitude: -3.81, longitude: -49.67, accuracy: 10 }; // ~1,1 km
 let passed = 0, failed = 0;
 
 function check(name, cond, extra = '') {
@@ -49,6 +53,10 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
     check('limite semanal é 42h até 15/12/2027', weeklyLimitMinutes('2027-12-15') === 42 * 60);
     check('limite semanal é 40h a partir de 16/12/2027', weeklyLimitMinutes('2027-12-16') === 40 * 60);
     check('escala 5x2 exige exatamente 2 folgas', normalizeRestDays([0, 6]).join() === '0,6' && normalizeRestDays([0]) === null && normalizeRestDays([1, 1]) === null);
+    check('raio padrão da empresa é 150 m', DEFAULT_RADIUS_METERS === 150 && normalizeCompanyLocation(COMPANY).radiusMeters === 150);
+    check('localização da empresa inválida é recusada', !!normalizeCompanyLocation({ latitude: 999, longitude: 0 }).error && !!normalizeCompanyLocation({ ...COMPANY, radiusMeters: 5 }).error);
+    check('distância haversine: perto dentro, longe fora', distanceMeters(COMPANY, NEAR) < 150 && distanceMeters(COMPANY, FAR) > 1000);
+    check('batida sem coordenadas é recusada na validação', !!parsePunchLocation(null).error && !!parsePunchLocation({ latitude: 'x', longitude: 0 }).error);
 
     let r = await req('GET', '/api/state');
     check('estado inicial pede setup', r.json.needsSetup === true);
@@ -93,15 +101,41 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
     r = await req('GET', '/api/today', { cookie: empCookie });
     check('funcionário não vê equipe', r.status === 403);
 
+    r = await req('POST', '/api/punch', { cookie: empCookie, body: {} });
+    check('batida sem foto é recusada', r.status === 400 && /Foto obrigatória/.test(r.json.error));
+    r = await req('POST', '/api/punch', { cookie: empCookie, body: { photo: 'data:image/jpeg;base64,' + Buffer.from('isto nao e imagem de verdade, so texto disfarcado de foto......').toString('base64') } });
+    check('foto inválida (magic bytes) é recusada', r.status === 400 && /Foto inválida/.test(r.json.error));
+    r = await req('POST', '/api/punch', { cookie: empCookie, body: { photo: 'foto-qualquer' } });
+    check('foto fora do formato é recusada', r.status === 400);
+    check('parsePunchPhoto aceita JPEG válido', !!parsePunchPhoto(PHOTO).buffer);
+    check('parsePunchPhoto recusa foto gigante', !!parsePunchPhoto('data:image/jpeg;base64,' + Buffer.concat([Buffer.from([0xff,0xd8,0xff]), Buffer.alloc(1100000, 1)]).toString('base64')).error);
+
+    r = await req('POST', '/api/punch', { cookie: empCookie, body: { photo: PHOTO, location: NEAR } });
+    check('sem localização da empresa configurada, batida é recusada', r.status === 409 && /Fale com o gestor/.test(r.json.error));
+    r = await req('POST', '/api/company-location', { cookie: empCookie, body: { ...COMPANY, radiusMeters: 150 } });
+    check('funcionário não configura localização da empresa', r.status === 403);
+    r = await req('POST', '/api/company-location', { cookie: managerCookie, body: { latitude: 999, longitude: 0 } });
+    check('gestor não salva coordenada inválida', r.status === 400);
+    r = await req('POST', '/api/company-location', { cookie: managerCookie, body: { ...COMPANY } });
+    check('gestor configura empresa com raio padrão 150 m', r.status === 200 && r.json.companyLocation.radiusMeters === 150);
+    r = await req('GET', '/api/state', { cookie: empCookie });
+    check('funcionário sabe que localização está configurada, sem ver coordenadas', r.json.companyLocationConfigured === true && r.json.companyLocation === null);
+    r = await req('POST', '/api/punch', { cookie: empCookie, body: { photo: PHOTO } });
+    check('batida sem localização do celular é recusada', r.status === 400 && /Localização obrigatória/.test(r.json.error));
+    r = await req('POST', '/api/punch', { cookie: empCookie, body: { photo: PHOTO, location: { latitude: 999, longitude: 0 } } });
+    check('batida com coordenada inválida é recusada', r.status === 400 && /Localização inválida/.test(r.json.error));
+    r = await req('POST', '/api/punch', { cookie: empCookie, body: { photo: PHOTO, location: FAR } });
+    check('batida fora da empresa é recusada com distância', r.status === 403 && /fora da empresa/.test(r.json.error) && r.json.distanceMeters > 1000 && r.json.radiusMeters === 150);
+
     const types = [];
     for (let i = 0; i < 4; i++) {
-      r = await req('POST', '/api/punch', { cookie: empCookie, body: {} });
+      r = await req('POST', '/api/punch', { cookie: empCookie, body: { photo: PHOTO, location: NEAR } });
       types.push(r.json.punch && r.json.punch.type);
       check(`batida ${i + 1} registrada (${types[i]})`, r.status === 201);
     }
     check('sequência entrada→almoço→volta→saída',
       JSON.stringify(types) === JSON.stringify(['entrada', 'saida_almoco', 'volta_almoco', 'saida']));
-    r = await req('POST', '/api/punch', { cookie: empCookie, body: {} });
+    r = await req('POST', '/api/punch', { cookie: empCookie, body: { photo: PHOTO, location: NEAR } });
     check('5ª batida no dia é bloqueada', r.status === 409);
 
     r = await req('DELETE', '/api/punches/qualquer', { cookie: managerCookie });
@@ -114,6 +148,19 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
     const today = r.json.reports[0].days.find(d => d.punches.length === 4);
     check('relatório mostra as 4 batidas de hoje', !!today);
     const entradaId = today.punches.find(p => p.type === 'entrada').id;
+    check('batidas do relatório trazem foto', today.punches.every(p => p.hasPhoto && p.photoUrl));
+    check('funcionário não vê coordenadas no próprio relatório', today.punches.every(p => p.location === null));
+    const photoUrl = today.punches.find(p => p.type === 'entrada').photoUrl;
+    let photoRes = await fetch(BASE + photoUrl, { headers: { Cookie: empCookie } });
+    check('funcionário vê a própria foto', photoRes.status === 200 && photoRes.headers.get('content-type').includes('image/jpeg'));
+    photoRes = await fetch(BASE + photoUrl, { headers: { Cookie: managerCookie } });
+    check('gestor vê a foto da batida', photoRes.status === 200);
+    photoRes = await fetch(BASE + photoUrl);
+    check('sem login não vê foto', photoRes.status === 401);
+    r = await req('POST', '/api/users', { cookie: managerCookie, body: { name: 'Outra Teste', email: 'outra@teste.com', password: 'senha-inicial-2', restDays: [0, 6] } });
+    r = await req('POST', '/api/login', { body: { email: 'outra@teste.com', password: 'senha-inicial-2' } });
+    photoRes = await fetch(BASE + photoUrl, { headers: { Cookie: r.cookie } });
+    check('funcionário não vê foto de outro', photoRes.status === 403);
 
     r = await req('POST', '/api/corrections', { cookie: managerCookie, body: { punchId: entradaId, correctedAt: new Date().toISOString(), justification: '' } });
     check('correção sem justificativa é bloqueada', r.status === 400);
@@ -125,6 +172,7 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
     r = await req('GET', '/api/report?userId=' + employeeId, { cookie: managerCookie });
     const corrected = r.json.reports[0].days.flatMap(d => d.punches).find(p => p.id === entradaId);
     check('relatório marca batida corrigida', corrected && corrected.corrected === true);
+    check('gestor vê localização e distância da batida', corrected.location && corrected.location.distanceMeters < 150 && corrected.location.latitude === NEAR.latitude);
 
     r = await req('POST', '/api/corrections', { cookie: managerCookie, body: { punchId: entradaId, correctedAt: new Date(Date.now() - 50 * 3600e3).toISOString(), justification: 'Teste de alerta de jornada semanal' } });
     check('correção para teste de horas extras registrada', r.status === 201);
@@ -138,6 +186,7 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
     r = await req('GET', '/api/audit', { cookie: managerCookie });
     check('auditoria registra a correção', r.json.audit.some(a => a.action === 'correction'));
     check('auditoria registra as batidas', r.json.audit.filter(a => a.action === 'punch').length === 4);
+    check('auditoria registra configuração da localização', r.json.audit.some(a => a.action === 'company-location'));
 
     r = await req('GET', '/api/export.csv', { cookie: managerCookie });
     check('CSV exporta com cabeçalho', r.status === 200 && r.text.includes('funcionario;email;data'));
@@ -145,11 +194,14 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
     check('CSV traz resumo para o contador', r.text.includes('RESUMO DO MÊS PARA O CONTADOR') && r.text.includes('dias_trabalhados') && r.text.includes('horas_extras_semana'));
     check('CSV traz horas por semana e alerta', r.text.includes('HORAS POR SEMANA') && r.text.includes('ACIMA DO LIMITE'));
     check('CSV marca folgas', r.text.includes('FOLGA') && r.text.includes('domingo e sábado'));
+    check('CSV traz distância máxima da empresa', r.text.includes('distancia_maxima_empresa_m'));
     r = await req('GET', '/api/export.csv', { cookie: empCookie });
     check('funcionário não exporta CSV', r.status === 403);
 
     r = await req('GET', '/api/today', { cookie: managerCookie });
-    check('gestor vê resumo da equipe hoje', r.status === 200 && r.json.rows.length === 2);
+    check('gestor vê resumo da equipe hoje', r.status === 200 && r.json.rows.length === 3);
+    check('equipe hoje traz fotos das batidas', r.json.rows.some(row => row.punches.length && row.punches.every(p => p.hasPhoto)));
+    check('equipe hoje traz distância das batidas ao gestor', r.json.rows.some(row => row.punches.length && row.punches.every(p => p.location && p.location.distanceMeters < 150)));
 
     r = await req('POST', '/api/users/toggle', { cookie: managerCookie, body: { userId: employeeId } });
     check('gestor desativa funcionário', r.status === 200 && r.json.user.active === false);
@@ -158,6 +210,9 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 
     const dbFile = JSON.parse(fs.readFileSync(path.join(dataDir, 'db.json'), 'utf8'));
     check('batidas originais continuam no banco (4)', dbFile.punches.length === 4);
+    check('foto guardada ligada à batida com hash', dbFile.punches.every(p => p.photo && p.photo.sha256 && fs.existsSync(path.join(dataDir, 'photos', p.photo.file))));
+    check('localização guardada ligada à batida', dbFile.punches.every(p => p.location && p.location.distanceMeters < 150 && p.location.radiusMeters === 150));
+    check('configuração da empresa guardada no banco', dbFile.settings.companyLocation.latitude === COMPANY.latitude && dbFile.settings.companyLocation.radiusMeters === 150);
     check('senha gravada com hash scrypt', dbFile.users.every(u => u.passwordHash.startsWith('scrypt$')));
     check('correções guardadas separadas da batida', dbFile.corrections.length === 2);
 

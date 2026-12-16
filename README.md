@@ -14,6 +14,24 @@ Node puro, zero dependências — mesmo padrão do CRM.
   Pode desativar/ativar sem apagar histórico.
 - **Bater ponto** pelo celular ou computador: entrada → saída para o almoço → volta → saída,
   sempre nessa ordem, com **data e hora do servidor** (o funcionário não escolhe a hora).
+- **Foto obrigatória na batida:** ao bater, abre a câmera frontal (com seletor de foto
+  como reserva), a foto é reduzida no aparelho (máx. ~640px, JPEG) e enviada junto.
+  Sem foto, a batida é recusada. O servidor valida a imagem pelos magic bytes
+  (JPEG/PNG de verdade) e pelo tamanho (máx. 1 MB), guarda a foto privada em
+  `data/photos/` ligada à batida, com hash SHA-256. O gestor vê a foto de cada
+  batida em "Equipe hoje" e no relatório; o funcionário vê só as próprias.
+- **Geolocalização obrigatória — ponto só dentro da empresa:** na aba **Empresa**, o
+  gestor configura latitude/longitude da empresa e o raio permitido em metros
+  (padrão **150 m**, entre 20 e 5000 m), podendo tocar em "Usar minha localização
+  atual" estando dentro da empresa. Cada batida exige as coordenadas do celular
+  (GPS); o servidor calcula a distância (haversine) e **recusa** batida sem
+  localização, com coordenada inválida ou fora do raio, mostrando a distância
+  aproximada. Se a empresa ainda não configurou a localização, a batida do
+  funcionário é recusada orientando falar com o gestor. Coordenadas, precisão,
+  distância e raio ficam guardados na batida; o gestor vê a distância em
+  "Equipe hoje" e no relatório (coordenadas no título da batida), e o CSV traz a
+  distância máxima do dia. O funcionário não vê as coordenadas da empresa.
+  Configurar/alterar a localização fica na auditoria.
 - **Registro imutável:** batida não pode ser editada nem apagada — não existe essa função.
   Correção só pelo gestor, como **registro novo com justificativa obrigatória**; a batida
   original continua guardada e o relatório marca a corrigida com `*`.
@@ -71,8 +89,11 @@ Variáveis de ambiente:
   ainda não têm tela própria (hoje, só via correção/auditoria do gestor).
 - Banco em arquivo JSON local: serve para teste e equipe pequena com **instância única**.
   Para o oficial, migrar para banco persistente (ex.: Postgres) com backup externo testado.
-- Sem geolocalização, foto ou biometria na batida (decisão a tomar com o jurídico:
-  ajuda contra fraude, mas envolve privacidade/LGPD).
+- Sem biometria na batida (a foto é só registro visual, sem reconhecimento
+  facial). Foto e geolocalização envolvem privacidade/LGPD: informar a equipe,
+  guardar só o necessário e validar com o jurídico. GPS de celular pode ter
+  imprecisão (principalmente em ambiente fechado) e pode ser falsificado por
+  aparelho adulterado — a foto junto ajuda na conferência do gestor.
 - Fuso fixo America/Belem.
 
 ## Próximos passos para publicar o link de teste

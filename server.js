@@ -10,6 +10,8 @@ const crypto = require('crypto');
 const PORT = Number(process.env.PORT || 3210);
 const DATA_DIR = process.env.PONTO_DATA_DIR || path.join(__dirname, 'data');
 const DB_FILE = path.join(DATA_DIR, 'db.json');
+const PHOTOS_DIR = path.join(DATA_DIR, 'photos');
+const MAX_PHOTO_BYTES = 1024 * 1024; // foto reduzida no celular (máx. ~640px)
 const PUBLIC_DIR = path.join(__dirname, 'public');
 const SETUP_TOKEN = process.env.PONTO_SETUP_TOKEN || '';
 const TZ = 'America/Belem';
@@ -38,6 +40,44 @@ function restDaysOf(user) {
   return [...DEFAULT_REST_DAYS];
 }
 function workdaysOf(user) { const rest = restDaysOf(user); return [0,1,2,3,4,5,6].filter(d => !rest.includes(d)); }
+
+/* ---- geolocalização: ponto só dentro da empresa ---- */
+const DEFAULT_RADIUS_METERS = 150;
+function validLatitude(v) { return typeof v === 'number' && Number.isFinite(v) && v >= -90 && v <= 90; }
+function validLongitude(v) { return typeof v === 'number' && Number.isFinite(v) && v >= -180 && v <= 180; }
+function normalizeCompanyLocation(body) {
+  const latitude = Number(body && body.latitude), longitude = Number(body && body.longitude);
+  if (!validLatitude(latitude) || !validLongitude(longitude))
+    return { error: 'Informe latitude e longitude válidas da empresa (ou use a localização atual do aparelho).' };
+  const radiusMeters = body.radiusMeters === undefined || body.radiusMeters === '' || body.radiusMeters === null
+    ? DEFAULT_RADIUS_METERS : Number(body.radiusMeters);
+  if (!Number.isFinite(radiusMeters) || radiusMeters < 20 || radiusMeters > 5000)
+    return { error: 'O raio permitido precisa ficar entre 20 e 5000 metros (padrão: 150 m).' };
+  return { latitude, longitude, radiusMeters: Math.round(radiusMeters) };
+}
+function companyLocation() {
+  const loc = db.settings && db.settings.companyLocation;
+  if (!loc || !validLatitude(Number(loc.latitude)) || !validLongitude(Number(loc.longitude))) return null;
+  const radiusMeters = Number(loc.radiusMeters);
+  return { latitude: Number(loc.latitude), longitude: Number(loc.longitude),
+    radiusMeters: Number.isFinite(radiusMeters) && radiusMeters >= 20 ? Math.round(radiusMeters) : DEFAULT_RADIUS_METERS,
+    updatedAt: loc.updatedAt || null, updatedBy: loc.updatedBy || null };
+}
+function distanceMeters(a, b) { // haversine
+  const rad = deg => deg * Math.PI / 180;
+  const dLat = rad(b.latitude - a.latitude), dLng = rad(b.longitude - a.longitude);
+  const h = Math.sin(dLat / 2) ** 2 + Math.cos(rad(a.latitude)) * Math.cos(rad(b.latitude)) * Math.sin(dLng / 2) ** 2;
+  return 6371000 * 2 * Math.atan2(Math.sqrt(h), Math.sqrt(1 - h));
+}
+function parsePunchLocation(value) {
+  if (!value || typeof value !== 'object')
+    return { error: 'Localização obrigatória: permita o acesso à localização do celular para bater o ponto dentro da empresa.' };
+  const latitude = Number(value.latitude), longitude = Number(value.longitude);
+  if (!validLatitude(latitude) || !validLongitude(longitude))
+    return { error: 'Localização inválida: não consegui confirmar onde você está. Ative o GPS e tente de novo dentro da empresa.' };
+  const accuracy = value.accuracy === undefined || value.accuracy === null ? null : Number(value.accuracy);
+  return { latitude, longitude, accuracy: Number.isFinite(accuracy) && accuracy >= 0 ? Math.round(accuracy) : null };
+}
 
 /* Logo embutida em base64: o push pelo conector não sobe binário.
    Para trocar a logo, regenere este bloco a partir de public/logo.png. */
@@ -1467,12 +1507,13 @@ const LOGO_PNG_BASE64 =
   'R3ayBOSMcBnuPmowYBRA2rVcdjgywmW4u2iHzcbLGeEywmXIkCEjXIYMGeEyZDhk+D9iCpj3HDLL3QAAAABJRU5ErkJggg==';
 const LOGO_PNG = Buffer.from(LOGO_PNG_BASE64, 'base64');
 
-fs.mkdirSync(DATA_DIR, { recursive: true });
+fs.mkdirSync(PHOTOS_DIR, { recursive: true, mode: 0o700 });
 
-function emptyDb() { return { users: [], punches: [], corrections: [], sessions: [], audit: [] }; }
+function emptyDb() { return { users: [], punches: [], corrections: [], sessions: [], audit: [], settings: { companyLocation: null } }; }
 let db;
 try { db = JSON.parse(fs.readFileSync(DB_FILE, 'utf8')); } catch { db = emptyDb(); }
-for (const k of Object.keys(emptyDb())) if (!Array.isArray(db[k])) db[k] = [];
+for (const k of ['users', 'punches', 'corrections', 'sessions', 'audit']) if (!Array.isArray(db[k])) db[k] = [];
+if (!db.settings || typeof db.settings !== 'object') db.settings = { companyLocation: null };
 
 let saveTimer = null;
 function save() {
@@ -1549,7 +1590,7 @@ function nextPunchType(userId, dateStr) {
   return PUNCH_TYPES.find(t => !done.includes(t)) || null;
 }
 
-function daySummary(user, dateStr) {
+function daySummary(user, dateStr, includeLocation = false) {
   const punches = punchesOf(user.id, dateStr);
   const byType = {};
   for (const p of punches) byType[p.type] = p;
@@ -1563,7 +1604,9 @@ function daySummary(user, dateStr) {
     if (diff > TOLERANCE_MIN) late = diff;
   }
   return { date: dateStr, punches: punches.map(p => ({ id: p.id, type: p.type, label: PUNCH_LABELS[p.type],
-      time: partsInTz(new Date(p.at)).time.slice(0, 5), at: p.at, corrected: !!p.corrected })),
+      time: partsInTz(new Date(p.at)).time.slice(0, 5), at: p.at, corrected: !!p.corrected,
+      hasPhoto: !!p.photo, photoUrl: p.photo ? `/api/punch-photo?id=${p.id}` : null,
+      location: includeLocation && p.location ? p.location : null })),
     workedMinutes: Math.round(worked), worked: fmtMinutes(worked), lateMinutes: late };
 }
 
@@ -1593,7 +1636,7 @@ function weeklySummary(user, anyDateInWeek) {
     overtime: fmtMinutes(overtimeMinutes), overLimit: overtimeMinutes > 0 };
 }
 
-function monthReport(user, month) { // month = 'YYYY-MM'
+function monthReport(user, month, includeLocation = false) { // month = 'YYYY-MM'
   const [y, m] = month.split('-').map(Number);
   const daysInMonth = new Date(Date.UTC(y, m, 0)).getUTCDate();
   const today = partsInTz(new Date()).date;
@@ -1605,7 +1648,7 @@ function monthReport(user, month) { // month = 'YYYY-MM'
     const weekday = weekdayOf(dateStr);
     const isRestDay = restDays.includes(weekday);
     const isWorkday = !isRestDay;
-    const summary = daySummary(user, dateStr);
+    const summary = daySummary(user, dateStr, includeLocation);
     const hasPunch = summary.punches.length > 0;
     const absent = isWorkday && !hasPunch && dateStr < today;
     if (hasPunch) presentDays++;
@@ -1657,6 +1700,22 @@ function loginFailed(key) {
   else rec.count++;
 }
 
+
+/* foto obrigatória da batida: valida magic bytes e tamanho, nunca confia no tipo declarado */
+function parsePunchPhoto(value) {
+  if (!value || typeof value !== 'string') return { error: 'Foto obrigatória: tire uma foto para bater o ponto.' };
+  const match = value.match(/^data:image\/(jpeg|png);base64,([A-Za-z0-9+/=\s]+)$/);
+  if (!match) return { error: 'Foto inválida: envie uma imagem JPEG ou PNG tirada na hora.' };
+  let buf;
+  try { buf = Buffer.from(match[2], 'base64'); } catch { return { error: 'Foto inválida: não foi possível ler a imagem.' }; }
+  if (buf.length < 100) return { error: 'Foto inválida: imagem muito pequena ou vazia.' };
+  if (buf.length > MAX_PHOTO_BYTES) return { error: 'Foto muito grande: tire a foto de novo (ela é reduzida automaticamente).' };
+  const isJpeg = buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
+  const isPng = buf.subarray(0, 8).equals(Buffer.from([0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a]));
+  if (!isJpeg && !isPng) return { error: 'Foto inválida: o arquivo não é uma imagem JPEG ou PNG de verdade.' };
+  return { buffer: buf, mime: isJpeg ? 'image/jpeg' : 'image/png', ext: isJpeg ? 'jpg' : 'png' };
+}
+
 /* ---- HTTP ---- */
 function send(res, status, body, type = 'application/json; charset=utf-8', extra = {}) {
   const data = type.startsWith('application/json') ? JSON.stringify(body) : body;
@@ -1667,7 +1726,7 @@ function send(res, status, body, type = 'application/json; charset=utf-8', extra
 function readBody(req) {
   return new Promise((resolve, reject) => {
     let size = 0; const chunks = [];
-    req.on('data', c => { size += c.length; if (size > 64 * 1024) { reject(new Error('grande')); req.destroy(); } else chunks.push(c); });
+    req.on('data', c => { size += c.length; if (size > 2 * 1024 * 1024) { reject(new Error('grande')); req.destroy(); } else chunks.push(c); });
     req.on('end', () => { try { resolve(chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {}); } catch { resolve({}); } });
     req.on('error', reject);
   });
@@ -1705,6 +1764,10 @@ const server = http.createServer(async (req, res) => {
       const today = partsInTz(new Date());
       const out = { needsSetup: db.users.length === 0, setupTokenRequired: !!SETUP_TOKEN,
         serverNow: { date: today.date, time: today.time }, me: me ? publicUser(me) : null };
+      const loc = companyLocation();
+      out.companyLocationConfigured = !!loc;
+      out.companyRadiusMeters = loc ? loc.radiusMeters : DEFAULT_RADIUS_METERS;
+      out.companyLocation = me && me.role === 'manager' ? loc : null;
       if (me) {
         out.today = daySummary(me, today.date);
         out.nextPunch = nextPunchType(me.id, today.date);
@@ -1762,12 +1825,58 @@ const server = http.createServer(async (req, res) => {
       const now = new Date(); const today = partsInTz(now);
       const type = nextPunchType(me.id, today.date);
       if (!type) return send(res, 409, { error: 'Você já bateu os 4 pontos de hoje.' });
-      const punch = { id: id(), userId: me.id, type, at: now.toISOString(), source: 'web' };
+      const photo = parsePunchPhoto(body.photo);
+      if (photo.error) return send(res, 400, { error: photo.error });
+      const company = companyLocation();
+      if (!company) return send(res, 409, { error: me.role === 'manager'
+        ? 'Localização da empresa ainda não configurada: configure latitude, longitude e raio na aba Empresa para liberar as batidas.'
+        : 'A localização da empresa ainda não foi configurada pelo gestor. Fale com o gestor para liberar a batida de ponto.' });
+      const location = parsePunchLocation(body.location);
+      if (location.error) return send(res, 400, { error: location.error });
+      const distance = Math.round(distanceMeters(company, location));
+      if (distance > company.radiusMeters)
+        return send(res, 403, { error: `Você está fora da empresa: distância aproximada de ${distance} m (limite de ${company.radiusMeters} m). O ponto só pode ser batido dentro da empresa.`,
+          distanceMeters: distance, radiusMeters: company.radiusMeters });
+      const punchId = id();
+      const photoFile = `${punchId}.${photo.ext}`;
+      fs.writeFileSync(path.join(PHOTOS_DIR, photoFile), photo.buffer, { mode: 0o600 });
+      const punch = { id: punchId, userId: me.id, type, at: now.toISOString(), source: 'web',
+        location: { ...location, distanceMeters: distance, radiusMeters: company.radiusMeters },
+        photo: { file: photoFile, mime: photo.mime, size: photo.buffer.length,
+          sha256: crypto.createHash('sha256').update(photo.buffer).digest('hex') } };
       db.punches.push(punch);
-      audit(me.id, 'punch', `${me.name} bateu ${PUNCH_LABELS[type]} às ${today.time} de ${today.date}`);
+      audit(me.id, 'punch', `${me.name} bateu ${PUNCH_LABELS[type]} às ${today.time} de ${today.date} (com foto, a ${distance} m da empresa)`);
       saveNow();
-      return send(res, 201, { punch: { type, label: PUNCH_LABELS[type], time: today.time.slice(0, 5), date: today.date },
+      return send(res, 201, { punch: { type, label: PUNCH_LABELS[type], time: today.time.slice(0, 5), date: today.date, distanceMeters: distance },
         today: daySummary(me, today.date), nextPunch: nextPunchType(me.id, today.date) });
+    }
+
+
+    /* foto privada da batida: gestor vê todas; funcionário só as próprias */
+    if (pathname === '/api/punch-photo' && req.method === 'GET') {
+      if (!requireAuth()) return;
+      const punch = db.punches.find(p => p.id === url.searchParams.get('id'));
+      if (!punch || !punch.photo) return send(res, 404, { error: 'Foto não encontrada.' });
+      if (me.role !== 'manager' && punch.userId !== me.id)
+        return send(res, 403, { error: 'Você só pode ver as suas próprias fotos de ponto.' });
+      const full = path.join(PHOTOS_DIR, path.basename(punch.photo.file));
+      if (!fs.existsSync(full)) return send(res, 404, { error: 'Foto não encontrada.' });
+      return send(res, 200, fs.readFileSync(full), punch.photo.mime, { 'Cache-Control': 'private, no-store' });
+    }
+
+    /* gestor: localização da empresa (ponto só dentro do raio) */
+    if (pathname === '/api/company-location' && req.method === 'GET') {
+      if (!requireManager()) return;
+      return send(res, 200, { companyLocation: companyLocation(), defaultRadiusMeters: DEFAULT_RADIUS_METERS });
+    }
+    if (pathname === '/api/company-location' && req.method === 'POST') {
+      if (!requireManager()) return;
+      const loc = normalizeCompanyLocation(body);
+      if (loc.error) return send(res, 400, { error: loc.error });
+      db.settings.companyLocation = { ...loc, updatedAt: nowIso(), updatedBy: me.id };
+      audit(me.id, 'company-location', `${me.name} configurou a localização da empresa: ${loc.latitude}, ${loc.longitude}, raio de ${loc.radiusMeters} m`);
+      saveNow();
+      return send(res, 200, { companyLocation: companyLocation() });
     }
 
     /* gestor: funcionários */
@@ -1820,7 +1929,7 @@ const server = http.createServer(async (req, res) => {
       if (!requireManager()) return;
       const today = partsInTz(new Date()).date;
       const rows = db.users.filter(u => u.active !== false).map(u => ({
-        user: publicUser(u), ...daySummary(u, today), nextPunch: nextPunchType(u.id, today) }));
+        user: publicUser(u), ...daySummary(u, today, true), nextPunch: nextPunchType(u.id, today) }));
       return send(res, 200, { date: today, rows });
     }
 
@@ -1834,7 +1943,7 @@ const server = http.createServer(async (req, res) => {
       if (me.role === 'manager') targets = targetId ? db.users.filter(u => u.id === targetId) : db.users;
       else targets = [me];
       if (!targets.length) return send(res, 404, { error: 'Funcionário não encontrado.' });
-      return send(res, 200, { month, reports: targets.map(u => monthReport(u, month)) });
+      return send(res, 200, { month, reports: targets.map(u => monthReport(u, month, me.role === 'manager')) });
     }
 
     /* exportação CSV (gestor) */
@@ -1847,10 +1956,10 @@ const server = http.createServer(async (req, res) => {
         return /[;"\r\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
       };
       const csvRow = values => values.map(csvCell).join(';');
-      const reports = db.users.map(user => monthReport(user, month));
+      const reports = db.users.map(user => monthReport(user, month, true));
       const lines = ['RELATÓRIO MENSAL DO PONTO — SS CAPITAL PRIME', `mes;${month}`, '',
         'BATIDAS DO MÊS',
-        'funcionario;email;data;dia_semana;tipo_dia;entrada;saida_almoco;volta_almoco;saida;horas_trabalhadas;atraso_min;falta;batida_corrigida'];
+        'funcionario;email;data;dia_semana;tipo_dia;entrada;saida_almoco;volta_almoco;saida;horas_trabalhadas;atraso_min;falta;batida_corrigida;distancia_maxima_empresa_m'];
       for (const report of reports) {
         const user = report.user;
         for (const day of report.days) {
@@ -1858,7 +1967,8 @@ const server = http.createServer(async (req, res) => {
           lines.push(csvRow([user.name, user.email, day.date, day.weekdayLabel,
             day.isRestDay ? 'FOLGA' : 'TRABALHO', t('entrada'), t('saida_almoco'), t('volta_almoco'), t('saida'),
             day.worked, day.lateMinutes, day.absent ? 'SIM' : '',
-            day.punches.some(p => p.corrected) ? 'SIM' : '']));
+            day.punches.some(p => p.corrected) ? 'SIM' : '',
+            day.punches.reduce((max, p) => Math.max(max, p.location ? p.location.distanceMeters : 0), 0) || '']));
         }
       }
       lines.push('', 'RESUMO DO MÊS PARA O CONTADOR',
@@ -1919,4 +2029,4 @@ const server = http.createServer(async (req, res) => {
 if (require.main === module) {
   server.listen(PORT, () => console.log(`Ponto SS Capital Prime rodando em http://localhost:${PORT}`));
 }
-module.exports = { server, PUNCH_TYPES, PUNCH_LABELS, WEEKDAY_LABELS, fmtMinutes, partsInTz, weeklyLimitMinutes, normalizeRestDays };
+module.exports = { server, PUNCH_TYPES, PUNCH_LABELS, WEEKDAY_LABELS, fmtMinutes, partsInTz, weeklyLimitMinutes, normalizeRestDays, parsePunchPhoto, MAX_PHOTO_BYTES, distanceMeters, normalizeCompanyLocation, parsePunchLocation, DEFAULT_RADIUS_METERS };
