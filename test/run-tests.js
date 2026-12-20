@@ -331,7 +331,7 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
     && page.includes('<meta name="apple-mobile-web-app-capable" content="yes">')
     && page.includes('<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">')
     && page.includes('<meta name="apple-mobile-web-app-title" content="Ponto SS">')
-    && page.includes('<link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png?v1">'));
+    && page.includes('<link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png?v2">'));
   check('PWA: página registra o service worker no escopo /',
     page.includes("navigator.serviceWorker.register('/sw.js', { scope: '/' })"));
 
