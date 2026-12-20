@@ -245,7 +245,7 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
         && `${w}x${h}` === icon.sizes
         && (ir.headers.get('cache-control') || '').includes('immutable'));
     }
-    const appleRes = await fetch(BASE + '/apple-touch-icon.png?v1');
+    const appleRes = await fetch(BASE + '/apple-touch-icon.png?v2');
     const appleBytes = Buffer.from(await appleRes.arrayBuffer());
     check('PWA: apple-touch-icon 180x180 PNG', appleRes.status === 200
       && appleRes.headers.get('content-type').includes('image/png')
@@ -257,8 +257,8 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
       && (swRes.headers.get('cache-control') || '').includes('no-cache')
       && swRes.headers.get('service-worker-allowed') === '/');
     check('PWA: SW cache-first só nos estáticos versionados',
-      sw.includes("const CACHE_NAME = 'ponto-ss-static-v1'")
-      && sw.includes("'/icons/icon-192.png?v1'") && sw.includes("'/icons/icon-maskable-512.png?v1'")
+      sw.includes("const CACHE_NAME = 'ponto-ss-static-v2'")
+      && sw.includes("'/icons/icon-192.png?v2'") && sw.includes("'/icons/icon-maskable-512.png?v2'")
       && sw.includes('STATIC_ASSETS.includes(url.pathname + url.search)'));
     check('PWA: SW nunca cacheia API/batida/foto e POST vai direto na rede',
       sw.includes("if (request.method !== 'GET') return;")
@@ -268,6 +268,8 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
       sw.includes("if (request.mode === 'navigate')") && sw.includes('event.respondWith(fetch(request))'));
     check('PWA: SW atualiza sem prender versão velha (skipWaiting + limpa cache antigo)',
       sw.includes('self.skipWaiting()') && sw.includes('caches.delete(k)') && sw.includes('self.clients.claim()'));
+    check('PWA: ícone diferenciado do CRM (faixa PONTO, versão v2 no manifest)',
+      manifest.icons.every(i => i.src.endsWith('?v2')));
     const headRes = await fetch(BASE + '/manifest.webmanifest', { method: 'HEAD' });
     check('PWA: HEAD do manifest responde 200 sem corpo', headRes.status === 200 && (await headRes.text()) === '');
 
@@ -290,7 +292,7 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
       check('com ACCESS_CODE: manifest abre para instalar, sem liberar dado', gr.status === 200 && (await gr.json()).short_name === 'Ponto SS');
       gr = await fetch(G + '/sw.js');
       check('com ACCESS_CODE: service worker abre para instalar', gr.status === 200);
-      gr = await fetch(G + '/icons/icon-192.png?v1');
+      gr = await fetch(G + '/icons/icon-192.png?v2');
       check('com ACCESS_CODE: ícone abre para instalar', gr.status === 200);
       gr = await fetch(G + '/api/punch', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Ponto': '1' }, body: '{}' });
       check('com ACCESS_CODE: batida continua travada sem código', gr.status === 401);
