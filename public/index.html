@@ -3,6 +3,14 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#060f1e">
+<link rel="manifest" href="/manifest.webmanifest">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Ponto SS">
+<link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png?v1">
+<link rel="icon" type="image/png" sizes="192x192" href="/icons/icon-192.png?v1">
 <title>Ponto Eletrônico — SS Capital Prime</title>
 <style>
   :root{--bg:#060f1e;--card:#0c1d36;--card2:#102a44;--line:#1e3a5c;--gold:#d4af37;--gold2:#f0d47a;--text:#f4f7fb;--muted:#a9bdd4;--ok:#2dd4bf;--bad:#f87171}
@@ -465,6 +473,15 @@ async function loadAudit() {
   } catch (e) { showMsg(e.message); }
 }
 load().catch(e => showMsg(e.message));
+</script>
+<script>
+/* PWA: registra o service worker (só estáticos versionados em cache;
+   batida continua exigindo online — ver /sw.js). */
+if ('serviceWorker' in navigator) {
+  window.addEventListener('load', () => {
+    navigator.serviceWorker.register('/sw.js', { scope: '/' }).catch(() => {});
+  });
+}
 </script>
 </body>
 </html>

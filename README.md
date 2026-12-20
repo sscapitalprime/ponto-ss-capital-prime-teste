@@ -49,6 +49,17 @@ Node puro, zero dependências — mesmo padrão do CRM.
 - **Logo embutida em base64 no `server.js`** (rota `/logo.png`), porque o push pelo
   conector não sobe binário. Para trocar a logo, regenere o bloco marcado a partir de
   `public/logo.png`.
+- **PWA (instalar na tela inicial):** manifest (`/manifest.webmanifest`, nome
+  "Ponto — SS Capital Prime", curto "Ponto SS", `standalone`, azul-marinho
+  `#060f1e`), ícones 192/512 + maskable e apple-touch-icon 180 gerados do símbolo
+  SS da logo, embutidos em base64 no `server.js` com cache forte versionado, e
+  service worker (`/sw.js`) seguro: cache-first **só** nos estáticos versionados,
+  navegação network-first e **nunca** cacheia API, batidas, fotos ou páginas —
+  bater ponto continua exigindo online, com foto e localização, e POST vai direto
+  para a rede (sem fila offline, sem fingir registro). Manifest/ícones/SW ficam
+  fora da trava `ACCESS_CODE` para dar para instalar; API e telas continuam
+  travadas. Para trocar os ícones, regenere os blocos base64 e suba a
+  `PWA_VERSION` no `server.js` (descarta o cache antigo no aparelho).
 - Senhas com hash **scrypt**, sessão por cookie HttpOnly, bloqueio após tentativas
   repetidas de login, visual preto/dourado/azul-marinho da SS, leve no celular.
 

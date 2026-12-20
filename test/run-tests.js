@@ -222,6 +222,53 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
     const logoBytes = Buffer.from(await logoRes.arrayBuffer());
     check('logo embutida responde como PNG', logoRes.status === 200 && logoRes.headers.get('content-type').includes('image/png') && logoBytes.subarray(0, 4).toString('hex') === '89504e47');
 
+    /* PWA: instalar na tela inicial (manifest, ícones, service worker) */
+    const pngSize = buf => [buf.readUInt32BE(16), buf.readUInt32BE(20)];
+    const manRes = await fetch(BASE + '/manifest.webmanifest');
+    const manifest = await manRes.json();
+    check('PWA: manifest responde como manifest+json', manRes.status === 200 && manRes.headers.get('content-type').includes('application/manifest+json'));
+    check('PWA: manifest nome, curto, standalone, start/scope e cores da marca',
+      manifest.name === 'Ponto — SS Capital Prime' && manifest.short_name === 'Ponto SS'
+      && manifest.display === 'standalone' && manifest.start_url === '/' && manifest.scope === '/'
+      && manifest.theme_color === '#060f1e' && manifest.background_color === '#060f1e');
+    check('PWA: manifest tem ícones 192, 512 e maskable',
+      manifest.icons.some(i => i.sizes === '192x192' && i.purpose === 'any')
+      && manifest.icons.some(i => i.sizes === '512x512' && i.purpose === 'any')
+      && manifest.icons.some(i => i.sizes === '512x512' && i.purpose === 'maskable'));
+    for (const icon of manifest.icons) {
+      const ir = await fetch(BASE + icon.src);
+      const ib = Buffer.from(await ir.arrayBuffer());
+      const [w, h] = pngSize(ib);
+      check(`PWA: ícone ${icon.sizes} ${icon.purpose} é PNG do tamanho certo, cache forte`,
+        ir.status === 200 && ir.headers.get('content-type').includes('image/png')
+        && ib.subarray(0, 4).toString('hex') === '89504e47'
+        && `${w}x${h}` === icon.sizes
+        && (ir.headers.get('cache-control') || '').includes('immutable'));
+    }
+    const appleRes = await fetch(BASE + '/apple-touch-icon.png?v1');
+    const appleBytes = Buffer.from(await appleRes.arrayBuffer());
+    check('PWA: apple-touch-icon 180x180 PNG', appleRes.status === 200
+      && appleRes.headers.get('content-type').includes('image/png')
+      && pngSize(appleBytes).join('x') === '180x180');
+    const swRes = await fetch(BASE + '/sw.js');
+    const sw = await swRes.text();
+    check('PWA: sw.js responde JS sem prender versão velha (no-cache)',
+      swRes.status === 200 && swRes.headers.get('content-type').includes('text/javascript')
+      && (swRes.headers.get('cache-control') || '').includes('no-cache')
+      && swRes.headers.get('service-worker-allowed') === '/');
+    check('PWA: SW cache-first só nos estáticos versionados',
+      sw.includes("const CACHE_NAME = 'ponto-ss-static-v1'")
+      && sw.includes("'/icons/icon-192.png?v1'") && sw.includes("'/icons/icon-maskable-512.png?v1'")
+      && sw.includes('STATIC_ASSETS.includes(url.pathname + url.search)'));
+    check('PWA: SW nunca cacheia API/batida/foto e POST vai direto na rede',
+      sw.includes("if (request.method !== 'GET') return;")
+      && sw.includes("if (url.pathname.startsWith('/api/')) return;")
+      && !sw.includes('/api/punch') && !sw.includes('sync'));
+    check('PWA: SW navegação network-first, página nunca do cache',
+      sw.includes("if (request.mode === 'navigate')") && sw.includes('event.respondWith(fetch(request))'));
+    check('PWA: SW atualiza sem prender versão velha (skipWaiting + limpa cache antigo)',
+      sw.includes('self.skipWaiting()') && sw.includes('caches.delete(k)') && sw.includes('self.clients.claim()'));
+
     /* trava de código de acesso (ACCESS_CODE): servidor extra com código de teste */
     const gateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ponto-gate-'));
     const gate = spawn(process.execPath, [path.join(__dirname, '..', 'server.js')], {
@@ -237,6 +284,14 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
       check('com ACCESS_CODE: API bloqueada sem código', gr.status === 401 && (await gr.json()).accessCodeRequired === true);
       gr = await fetch(G + '/logo.png');
       check('com ACCESS_CODE: logo da tela do código abre', gr.status === 200);
+      gr = await fetch(G + '/manifest.webmanifest');
+      check('com ACCESS_CODE: manifest abre para instalar, sem liberar dado', gr.status === 200 && (await gr.json()).short_name === 'Ponto SS');
+      gr = await fetch(G + '/sw.js');
+      check('com ACCESS_CODE: service worker abre para instalar', gr.status === 200);
+      gr = await fetch(G + '/icons/icon-192.png?v1');
+      check('com ACCESS_CODE: ícone abre para instalar', gr.status === 200);
+      gr = await fetch(G + '/api/punch', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Ponto': '1' }, body: '{}' });
+      check('com ACCESS_CODE: batida continua travada sem código', gr.status === 401);
       gr = await fetch(G + '/access-code', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: 'code=errado', redirect: 'manual' });
       check('código errado é recusado sem vazar', gr.status === 401 && !(await gr.text()).includes('codigo-teste-123'));
       gr = await fetch(G + '/access-code', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: 'code=codigo-teste-123', redirect: 'manual' });
@@ -266,6 +321,15 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
   check('câmera: desfaz o espelho do iOS na prévia', page.includes("classList.toggle('unmirror', IS_IOS)") && page.includes('video.unmirror{transform:scaleX(-1)}'));
   check('câmera: foto salva desfaz o espelho do iOS', page.includes('video.videoHeight, IS_IOS)'));
   check('câmera: seletor de foto reserva sem inversão', page.includes('shrinkToDataUrl(img, img.naturalWidth, img.naturalHeight)'));
+  check('PWA: página tem manifest, theme-color e metas Apple',
+    page.includes('<link rel="manifest" href="/manifest.webmanifest">')
+    && page.includes('<meta name="theme-color" content="#060f1e">')
+    && page.includes('<meta name="apple-mobile-web-app-capable" content="yes">')
+    && page.includes('<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">')
+    && page.includes('<meta name="apple-mobile-web-app-title" content="Ponto SS">')
+    && page.includes('<link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png?v1">'));
+  check('PWA: página registra o service worker no escopo /',
+    page.includes("navigator.serviceWorker.register('/sw.js', { scope: '/' })"));
 
   console.log(`\n${passed} testes aprovados, ${failed} falhas`);
   process.exit(failed ? 1 : 0);
