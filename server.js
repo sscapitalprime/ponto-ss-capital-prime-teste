@@ -4572,6 +4572,9 @@ async function checkPreviousCycleDelivery() {
   try {
     if (!db.users.length) return null; // sistema ainda sem equipe: nada a fechar
     const cycle = previousCycleMonth();
+    /* Ciclo sem nenhuma batida (ex.: mês anterior à implantação) não
+       gera relatório sozinho; se precisar, o gestor usa o botão manual. */
+    if (!db.punches.some(p => partsInTz(new Date(p.at)).date.slice(0, 7) === cycle)) return null;
     const record = db.crmDeliveries.find(d => d.cycle === cycle);
     if (record && record.status === 'enviado') return null;
     return await deliverCycleReport(cycle, { actorId: null });
