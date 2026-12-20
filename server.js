@@ -10,6 +10,7 @@ const crypto = require('crypto');
 
 const PORT = Number(process.env.PORT || 3210);
 const DATA_DIR = process.env.PONTO_DATA_DIR || path.join(__dirname, 'data');
+const PONTO_DATA_DIR_EXPLICIT = !!process.env.PONTO_DATA_DIR;
 const DB_FILE = path.join(DATA_DIR, 'db.json');
 const PHOTOS_DIR = path.join(DATA_DIR, 'photos');
 const MAX_PHOTO_BYTES = 1024 * 1024; // foto reduzida no celular (máx. ~640px)
@@ -4372,14 +4373,77 @@ function monthReport(user, month, includeLocation = false) { // month = 'YYYY-MM
 
 /* ---- integração ponto -> CRM: relatório de fim de ciclo ----
    Protocolo fixo: POST CRM_REPORT_URL com header x-ss-integration-secret
-   (SS_INTEGRATION_SECRET, mesmo valor no ponto e no CRM, só no ambiente).
+   (chave resolvida por resolveSsIntegrationSecret, abaixo).
    O CRM responde 201 criado / 200 {duplicate:true} / 503 não configurado /
    401 segredo errado. O envio nunca trava nem derruba o ponto. */
 const DEFAULT_CRM_REPORT_URL = 'http://127.0.0.1:3000/api/integracao/ponto-relatorio';
 const CRM_NOT_CONFIGURED_MSG = 'Integração com o CRM não configurada no servidor (SS_INTEGRATION_SECRET).';
 const cycleDeliveriesInFlight = new Set();
+/* Chave da integração ponto → CRM, resolvida nesta ordem:
+   1) SS_INTEGRATION_SECRET definida no ambiente (mesmo vazia ou curta)
+      manda: vazia/curta = integração desligada, como sempre. É o
+      caminho de servidores separados: mesmo valor nos dois ambientes.
+   2) Variável AUSENTE e PONTO_DATA_DIR explícito (oficial: ponto e CRM
+      no mesmo servidor, dados em pastas irmãs): a chave vive no arquivo
+      compartilhado irmão das pastas de dados
+      (dirname(PONTO_DATA_DIR)/ss-integration-secret), criado sozinho na
+      primeira chamada com segredo aleatório forte e permissão 0600; o
+      outro serviço lê o mesmo arquivo. Sem passo manual.
+      SS_INTEGRATION_SECRET_FILE, se definida, troca o caminho.
+   Falha ao criar/ler o arquivo = integração não configurada (ciclo fica
+   pendente), sem derrubar o ponto. O valor nunca é logado nem exposto. */
+let ssIntegrationSecretCache = null;
+function ssIntegrationSecretFile() {
+  const override = typeof process.env.SS_INTEGRATION_SECRET_FILE === 'string'
+    ? process.env.SS_INTEGRATION_SECRET_FILE.trim() : '';
+  if (override) return path.resolve(override);
+  if (!PONTO_DATA_DIR_EXPLICIT) return null;
+  return path.join(path.dirname(path.resolve(DATA_DIR)), 'ss-integration-secret');
+}
+function readSsIntegrationSecretFile(file) {
+  /* Retry curto: o outro serviço pode ter acabado de criar o arquivo
+     (existe, mas a escrita ainda não terminou). Arquivo inválido de
+     verdade nunca é sobrescrito — integração fica desligada. */
+  for (let attempt = 0; attempt < 10; attempt++) {
+    let value = '';
+    try { value = fs.readFileSync(file, 'utf8').trim(); } catch { return ''; }
+    if (value.length >= 32 && !/\s/.test(value)) return value;
+    if (attempt < 9) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+  }
+  return '';
+}
+function resolveSsIntegrationSecret() {
+  if (typeof process.env.SS_INTEGRATION_SECRET === 'string') {
+    return process.env.SS_INTEGRATION_SECRET.trim();
+  }
+  const file = ssIntegrationSecretFile();
+  if (!file) return '';
+  if (ssIntegrationSecretCache && ssIntegrationSecretCache.file === file) {
+    return ssIntegrationSecretCache.value;
+  }
+  let value = readSsIntegrationSecretFile(file);
+  if (!value) {
+    let fd = null;
+    try {
+      fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+      fd = fs.openSync(file, 'wx', 0o600);
+      value = crypto.randomBytes(32).toString('hex');
+      fs.writeFileSync(fd, `${value}\n`);
+      fs.fsyncSync(fd);
+    } catch (err) {
+      const createdHere = fd !== null;
+      value = '';
+      if (err && err.code === 'EEXIST') value = readSsIntegrationSecretFile(file);
+      else if (createdHere) { try { fs.unlinkSync(file); } catch { /* fica p/ correção manual */ } }
+    } finally {
+      if (fd !== null) { try { fs.closeSync(fd); } catch { /* já fechado */ } }
+    }
+  }
+  if (value) ssIntegrationSecretCache = { file, value };
+  return value;
+}
 function integrationConfigured(secret) {
-  const value = secret !== undefined ? secret : (process.env.SS_INTEGRATION_SECRET || '');
+  const value = secret !== undefined ? secret : resolveSsIntegrationSecret();
   return typeof value === 'string' && value.length >= 16;
 }
 /* CSV mensal idêntico ao de /api/export.csv (mesmas linhas/colunas/BOM).
@@ -4500,7 +4564,7 @@ function failCycleDelivery(record, actorId, message, httpStatus) {
 async function deliverCycleReport(month, { url, secret, actorId, force } = {}) {
   const cycle = month;
   const targetUrl = url || process.env.CRM_REPORT_URL || DEFAULT_CRM_REPORT_URL;
-  const secretValue = secret !== undefined ? secret : (process.env.SS_INTEGRATION_SECRET || '');
+  const secretValue = secret !== undefined ? secret : resolveSsIntegrationSecret();
   let record = db.crmDeliveries.find(d => d.cycle === cycle) || null;
   if (record && record.status === 'enviado' && !force)
     return { ok: true, skipped: true, status: 'enviado', cycle, duplicate: !!record.duplicate, delivery: record };

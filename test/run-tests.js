@@ -435,6 +435,101 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
           .every(action => dbMem.audit.some(a => a.action === action))
         && !dbMem.audit.some(a => (a.detail || '').includes(SECRET)));
     } finally { stub.close(); }
+
+    /* auto-configuração no mesmo servidor: SS_INTEGRATION_SECRET AUSENTE
+       + PONTO_DATA_DIR explícito => chave criada sozinha no arquivo
+       compartilhado irmão das pastas de dados (o CRM, com a pasta irmã,
+       lê o mesmo arquivo). Variável vazia segue desligando sem criar
+       arquivo. Entrega conferida contra stub que captura o header. */
+    {
+      const http2 = require('http');
+      let autoStubLast = null;
+      const autoStub = http2.createServer((reqStub, resStub) => {
+        const chunks = [];
+        reqStub.on('data', c => chunks.push(c));
+        reqStub.on('end', () => {
+          autoStubLast = { headers: reqStub.headers };
+          resStub.writeHead(201, { 'Content-Type': 'application/json' });
+          resStub.end(JSON.stringify({ ok: true }));
+        });
+      });
+      await new Promise(resolve => autoStub.listen(0, '127.0.0.1', resolve));
+      const autoStubUrl = `http://127.0.0.1:${autoStub.address().port}/api/integracao/ponto-relatorio`;
+      const spawnPonto = (port, dataDirPath, secretEnv) => {
+        const childEnv = { ...process.env, PORT: String(port), PONTO_DATA_DIR: dataDirPath,
+          ACCESS_CODE: '', CRM_REPORT_URL: autoStubUrl, SS_INTEGRATION_SECRET_FILE: '' };
+        if (secretEnv === undefined) delete childEnv.SS_INTEGRATION_SECRET;
+        else childEnv.SS_INTEGRATION_SECRET = secretEnv;
+        const child = spawn(process.execPath, [path.join(__dirname, '..', 'server.js')],
+          { env: childEnv, stdio: ['ignore', 'pipe', 'pipe'] });
+        child.log = '';
+        child.stdout.on('data', d => { child.log += d; });
+        child.stderr.on('data', d => { child.log += d; });
+        return child;
+      };
+      const waitPonto = async (port) => {
+        for (let i = 0; i < 50; i++) {
+          try { const r0 = await fetch(`http://127.0.0.1:${port}/api/state`); if (r0.ok) return; } catch {}
+          await sleep(100);
+        }
+        throw new Error('ponto extra não subiu na porta ' + port);
+      };
+      const setupGestor = async (port) => {
+        const r0 = await fetch(`http://127.0.0.1:${port}/api/setup`, {
+          method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Ponto': '1' },
+          body: JSON.stringify({ name: 'Gestor Auto', email: 'gestor-auto@teste.com', password: 'senha-gestor-auto-123' }),
+        });
+        await r0.text();
+        return (r0.headers.get('set-cookie') || '').split(';')[0];
+      };
+      const autoParent = fs.mkdtempSync(path.join(os.tmpdir(), 'ss-auto-ponto-'));
+      const autoSecretFile = path.join(autoParent, 'ss-integration-secret');
+      try {
+        const offChild = spawnPonto(3395, path.join(autoParent, 'data-ponto'), '');
+        try {
+          await waitPonto(3395);
+          const offCookie = await setupGestor(3395);
+          const st = await (await fetch('http://127.0.0.1:3395/api/cycle-report/status',
+            { headers: { Cookie: offCookie } })).json();
+          check('auto: variável vazia desliga (configured:false) e não cria arquivo',
+            st.configured === false && !fs.existsSync(autoSecretFile));
+        } finally { offChild.kill(); await sleep(200); }
+
+        const autoChild = spawnPonto(3396, path.join(autoParent, 'data-ponto'), undefined);
+        try {
+          await waitPonto(3396);
+          const loginRes = await fetch('http://127.0.0.1:3396/api/login', {
+            method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Ponto': '1' },
+            body: JSON.stringify({ email: 'gestor-auto@teste.com', password: 'senha-gestor-auto-123' }),
+          });
+          await loginRes.text();
+          const autoCookie = (loginRes.headers.get('set-cookie') || '').split(';')[0];
+          const st = await (await fetch('http://127.0.0.1:3396/api/cycle-report/status',
+            { headers: { Cookie: autoCookie } })).json();
+          check('auto: sem variável, status mostra integração configurada',
+            st.configured === true);
+          const fileSecret = fs.readFileSync(autoSecretFile, 'utf8').trim();
+          check('auto: arquivo compartilhado irmão criado 0600 com segredo forte',
+            (fs.statSync(autoSecretFile).mode & 0o777) === 0o600
+            && fileSecret.length >= 32 && !/\s/.test(fileSecret));
+          const sendRes = await fetch('http://127.0.0.1:3396/api/cycle-report/send', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-Ponto': '1', Cookie: autoCookie },
+            body: JSON.stringify({ month: '2026-11' }),
+          });
+          const sendJson = await sendRes.json();
+          check('auto: entrega usa o segredo do arquivo compartilhado (header igual)',
+            sendRes.status === 200 && sendJson.ok === true && sendJson.status === 'enviado'
+            && autoStubLast && autoStubLast.headers['x-ss-integration-secret'] === fileSecret);
+          check('auto: segredo não vaza na resposta nem no log do servidor',
+            !JSON.stringify(sendJson).includes(fileSecret)
+            && !autoChild.log.includes(fileSecret));
+        } finally { autoChild.kill(); await sleep(200); }
+      } finally {
+        autoStub.close();
+        fs.rmSync(autoParent, { recursive: true, force: true });
+      }
+    }
   } catch (err) {
     failed++;
     console.log('ERRO inesperado:', err.message);

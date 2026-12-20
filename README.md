@@ -54,9 +54,14 @@ Node puro, zero dependências — mesmo padrão do CRM.
   fechar/reenviar na mão em **Relatório do mês → "Fechar ciclo e enviar ao CRM"**
   (mês selecionado; o CRM é idempotente e não duplica ciclo já recebido). Cada
   entrega fica registrada (`enviado`/`pendente`/`erro`, tentativas, último erro)
-  e na auditoria. Exige `SS_INTEGRATION_SECRET` (mín. 16 caracteres) com **o mesmo
-  valor no ponto e no CRM, só no ambiente do servidor** — sem ela, nada é enviado
-  e o ciclo fica `pendente` com aviso na tela do relatório.
+  e na auditoria. A chave da integração se resolve sozinha quando ponto e CRM
+  estão **no mesmo servidor** (oficial): sem `SS_INTEGRATION_SECRET` definida e
+  com `PONTO_DATA_DIR` explícito, ela vive no arquivo compartilhado irmão das
+  pastas de dados (`ss-integration-secret`, permissão 0600), criado na primeira
+  chamada — nenhum passo manual. Em **servidores separados**, definir
+  `SS_INTEGRATION_SECRET` (mín. 16 caracteres) com **o mesmo valor no ponto e
+  no CRM, só no ambiente**. Variável definida vazia/curta desliga a integração:
+  nada é enviado e o ciclo fica `pendente` com aviso na tela do relatório.
 - **Logo embutida em base64 no `server.js`** (rota `/logo.png`), porque o push pelo
   conector não sobe binário. Para trocar a logo, regenere o bloco marcado a partir de
   `public/logo.png`.
@@ -96,7 +101,8 @@ Variáveis de ambiente:
 | `PONTO_DATA_DIR` | Pasta do banco `db.json` (padrão `./data`) |
 | `ACCESS_CODE` | Se definida, trava o link inteiro com código de acesso único da empresa (mesmo código do CRM): tela de código antes de qualquer tela/API, cookie assinado HttpOnly de 180 dias, rate limit nas tentativas |
 | `PONTO_SETUP_TOKEN` | Se definida, o primeiro acesso exige esse token (trava opcional para o link oficial) |
-| `SS_INTEGRATION_SECRET` | Segredo da integração ponto → CRM (mín. 16 caracteres): **mesmo valor no ponto e no CRM, só no ambiente** — nunca no código. Sem ela, o fechamento de ciclo fica pendente |
+| `SS_INTEGRATION_SECRET` | Segredo da integração ponto → CRM — nunca no código. **Mesmo servidor**: não definir (chave automática no arquivo compartilhado irmão de `PONTO_DATA_DIR`). **Servidores separados**: mesmo valor (mín. 16 caracteres) no ponto e no CRM, só no ambiente. Vazia/curta = desligada, ciclo fica pendente |
+| `SS_INTEGRATION_SECRET_FILE` | Opcional: caminho do arquivo da chave automática, se o padrão não servir |
 | `CRM_REPORT_URL` | Opcional: endereço que recebe o relatório do ciclo no CRM (padrão `http://127.0.0.1:3000/api/integracao/ponto-relatorio`) |
 
 ## Limites desta versão — ler antes do uso oficial
