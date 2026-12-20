@@ -136,9 +136,15 @@
         <h2>Relatório mensal para o contador</h2>
         <p class="small" style="margin-top:6px">Escala 5x2: dois dias de folga por semana. Alerta quando a semana passa de 42h (40h a partir de 16/12/2027).</p>
         <div class="row" style="margin-top:10px">
-          <div><label>Mês</label><input id="rep-month" type="month"></div>
+          <div><label>Mês</label><input id="rep-month" type="month" onchange="renderCycleStatus()"></div>
           <div><label>&nbsp;</label><button class="primary" style="margin-top:0" onclick="loadReport()">Ver relatório</button></div>
           <div><label>&nbsp;</label><button class="ghost" style="width:100%;padding:14px" onclick="exportCsv()">Baixar CSV</button></div>
+        </div>
+        <div style="margin-top:16px;border-top:1px solid var(--line);padding-top:14px">
+          <h3>Fechamento do ciclo no CRM</h3>
+          <p class="small" style="margin-top:6px">O relatório do mês fechado vai sozinho para o CRM no começo do mês seguinte. Se precisar fechar agora (ou reenviar), use o botão com o mês selecionado acima — o CRM não duplica ciclo já recebido.</p>
+          <button class="primary" id="cycleSendBtn" onclick="sendCycleReport()">Fechar ciclo e enviar ao CRM</button>
+          <p class="small" id="cycleStatus" style="margin-top:10px"></p>
         </div>
         <div id="reportOut" style="margin-top:16px"></div>
       </section>
@@ -346,6 +352,7 @@ function tab(name) {
   ['team', 'users', 'report', 'audit', 'company'].forEach(t => $('tab-' + t).classList.toggle('hidden', t !== name));
   if (name === 'team') loadTeam();
   if (name === 'users') loadUsers();
+  if (name === 'report') loadCycleStatus();
   if (name === 'audit') loadAudit();
   if (name === 'company') loadCompanyLocation();
 }
@@ -457,6 +464,45 @@ async function loadMyReport() {
   } catch (e) { showMsg(e.message); }
 }
 function exportCsv() { location.href = '/api/export.csv?month=' + encodeURIComponent($('rep-month').value); }
+let cycleConfigured = null, cycleDeliveries = [];
+async function loadCycleStatus() {
+  try {
+    const r = await api('/api/cycle-report/status');
+    cycleConfigured = r.configured; cycleDeliveries = r.deliveries || [];
+  } catch (e) { cycleConfigured = null; cycleDeliveries = []; }
+  renderCycleStatus();
+}
+function renderCycleStatus() {
+  const el = $('cycleStatus'); if (!el) return;
+  const month = $('rep-month').value;
+  const delivery = cycleDeliveries.find(d => d.cycle === month);
+  const when = iso => iso ? new Date(iso).toLocaleString('pt-BR', { timeZone: 'America/Belem' }) : '';
+  let text = !delivery ? `Ciclo ${month} ainda não foi enviado ao CRM.`
+    : delivery.status === 'enviado'
+      ? `✓ Ciclo ${month} enviado ao CRM em ${when(delivery.sentAt)}${delivery.duplicate ? ' (o CRM já tinha este ciclo; duplicado ignorado)' : ''}.`
+    : delivery.status === 'pendente'
+      ? `⏳ Ciclo ${month} pendente de envio${delivery.lastError ? ': ' + delivery.lastError : '.'}`
+      : `⚠ Última tentativa do ciclo ${month} falhou${delivery.lastError ? ': ' + delivery.lastError : '.'} Confira e toque no botão para tentar de novo.`;
+  if (cycleConfigured === false)
+    text += ' ⚠ Integração com o CRM não configurada no servidor (SS_INTEGRATION_SECRET): o envio automático fica pendente até configurar o mesmo segredo no ponto e no CRM.';
+  el.textContent = text;
+}
+async function sendCycleReport() {
+  const month = $('rep-month').value;
+  if (!/^\d{4}-\d{2}$/.test(month)) { showMsg('Selecione o mês do ciclo para enviar ao CRM.'); return; }
+  if (!confirm(`Fechar o ciclo ${month} e enviar o relatório ao CRM agora?`)) return;
+  const btn = $('cycleSendBtn');
+  btn.disabled = true; btn.textContent = 'Enviando ao CRM...';
+  try {
+    const r = await post('/api/cycle-report/send', { month });
+    if (r.ok) showMsg(r.duplicate
+      ? `Ciclo ${month} já estava no CRM; duplicado ignorado, nada foi sobrescrito.`
+      : `Ciclo ${month} fechado e enviado ao CRM. ✓`, true);
+    else showMsg(r.error || 'Não foi possível enviar o ciclo ao CRM. Tente de novo em alguns minutos.');
+    await loadCycleStatus();
+  } catch (e) { showMsg(e.message); }
+  btn.disabled = false; btn.textContent = 'Fechar ciclo e enviar ao CRM';
+}
 async function correct() {
   try {
     await post('/api/corrections', { punchId: $('cor-punch').value.trim(),

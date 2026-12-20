@@ -10,7 +10,12 @@ const PORT = 3399;
 const BASE = `http://127.0.0.1:${PORT}`;
 const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ponto-ss-test-'));
 process.env.PONTO_DATA_DIR = dataDir;
-const { weeklyLimitMinutes, normalizeRestDays, parsePunchPhoto, distanceMeters, normalizeCompanyLocation, parsePunchLocation, assessPunchLocation, DEFAULT_RADIUS_METERS } = require('../server.js');
+/* integração com o CRM: teste nunca usa segredo/URL reais do ambiente —
+   o servidor de teste sobe sem segredo (gatilho automático não chama nada)
+   e as entregas são exercitadas contra um stub HTTP local */
+delete process.env.SS_INTEGRATION_SECRET;
+delete process.env.CRM_REPORT_URL;
+const { weeklyLimitMinutes, normalizeRestDays, parsePunchPhoto, distanceMeters, normalizeCompanyLocation, parsePunchLocation, assessPunchLocation, DEFAULT_RADIUS_METERS, buildMonthCsv, buildCycleReportPayload, deliverCycleReport, getDb } = require('../server.js');
 const PHOTO = 'data:image/jpeg;base64,' + Buffer.concat([Buffer.from([0xff,0xd8,0xff,0xe0]), Buffer.alloc(300, 7), Buffer.from([0xff,0xd9])]).toString('base64');
 const COMPANY = { latitude: -3.8, longitude: -49.67 };
 const NEAR = { latitude: -3.8005, longitude: -49.6705, accuracy: 12 }; // ~78 m
@@ -36,7 +41,7 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 
 (async () => {
   const server = spawn(process.execPath, [path.join(__dirname, '..', 'server.js')], {
-    env: { ...process.env, PORT: String(PORT), PONTO_DATA_DIR: dataDir },
+    env: { ...process.env, PORT: String(PORT), PONTO_DATA_DIR: dataDir, SS_INTEGRATION_SECRET: '', CRM_REPORT_URL: '' },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   let serverLog = '';
@@ -196,6 +201,26 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
     r = await req('GET', '/api/export.csv', { cookie: empCookie });
     check('funcionário não exporta CSV', r.status === 403);
 
+    /* fechamento do ciclo no CRM: rotas manuais só do gestor; servidor de
+       teste sem SS_INTEGRATION_SECRET -> pendente, sem chamar o CRM */
+    r = await req('POST', '/api/cycle-report/send', { cookie: empCookie, body: { month: '2025-01' } });
+    check('ciclo CRM: funcionário não envia fechamento', r.status === 403);
+    r = await req('GET', '/api/cycle-report/status', { cookie: empCookie });
+    check('ciclo CRM: funcionário não vê status de entrega', r.status === 403);
+    r = await req('POST', '/api/cycle-report/send', { body: { month: '2025-01' } });
+    check('ciclo CRM: sem login não envia fechamento', r.status === 401);
+    r = await req('GET', '/api/cycle-report/status', { cookie: managerCookie });
+    check('ciclo CRM: status do gestor mostra integração não configurada', r.status === 200 && r.json.configured === false && Array.isArray(r.json.deliveries));
+    r = await req('POST', '/api/cycle-report/send', { cookie: managerCookie, body: { month: 'janeiro' } });
+    check('ciclo CRM: mês inválido é recusado', r.status === 400);
+    r = await req('POST', '/api/cycle-report/send', { cookie: managerCookie, body: { month: '2025-01' } });
+    check('ciclo CRM: sem segredo, envio manual fica pendente sem chamar o CRM',
+      r.status === 200 && r.json.ok === false && r.json.notConfigured === true && r.json.status === 'pendente'
+      && r.json.error === 'Integração com o CRM não configurada no servidor (SS_INTEGRATION_SECRET).');
+    r = await req('GET', '/api/cycle-report/status', { cookie: managerCookie });
+    check('ciclo CRM: entrega pendente registrada no status',
+      r.json.deliveries.some(d => d.cycle === '2025-01' && d.status === 'pendente' && d.attempts === 0 && /SS_INTEGRATION_SECRET/.test(d.lastError)));
+
     r = await req('GET', '/api/today', { cookie: managerCookie });
     check('gestor vê resumo da equipe hoje', r.status === 200 && r.json.rows.length === 3);
     check('equipe hoje traz fotos das batidas', r.json.rows.some(row => row.punches.length && row.punches.every(p => p.hasPhoto)));
@@ -276,7 +301,7 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
     /* trava de código de acesso (ACCESS_CODE): servidor extra com código de teste */
     const gateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ponto-gate-'));
     const gate = spawn(process.execPath, [path.join(__dirname, '..', 'server.js')], {
-      env: { ...process.env, PORT: '3398', PONTO_DATA_DIR: gateDir, ACCESS_CODE: 'codigo-teste-123' },
+      env: { ...process.env, PORT: '3398', PONTO_DATA_DIR: gateDir, ACCESS_CODE: 'codigo-teste-123', SS_INTEGRATION_SECRET: '', CRM_REPORT_URL: '' },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     try {
@@ -309,6 +334,107 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
       gr = await fetch(G + '/access-code', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: 'code=errado-final', redirect: 'manual' });
       check('rate limit nas tentativas do código', gr.status === 429);
     } finally { gate.kill(); fs.rmSync(gateDir, { recursive: true, force: true }); }
+
+    /* integração ponto -> CRM: payload e entrega contra stub HTTP local.
+       Semeia o banco em memória deste processo (getDb) — o servidor de
+       teste já cumpriu seu papel e o banco descartável é apagado no fim. */
+    const http = require('http');
+    const dbMem = getDb();
+    const mkUser = (name, email, role) => ({ id: 'u-' + email, name, email, role, active: true,
+      scheduleStart: '08:00', scheduleEnd: '18:00', restDays: [0, 6], workdays: [1, 2, 3, 4, 5] });
+    const empMem = mkUser('Funcionária Ciclo', 'ciclo@teste.com', 'employee');
+    dbMem.users.push(mkUser('Gestor Ciclo', 'gestor-ciclo@teste.com', 'manager'), empMem);
+    const punchMem = (type, at, inconsistency) => ({ id: 'p-' + type, userId: empMem.id, type, at,
+      source: 'web', location: { latitude: -3.81, longitude: -49.67, accuracy: 10,
+        distanceMeters: inconsistency ? 1100 : 50, radiusMeters: 150, inconsistency }, photo: null });
+    /* 2026-11-02 (segunda) 08:00-12:00 e 13:00-18:00 em America/Belem = 9h */
+    dbMem.punches.push(
+      punchMem('entrada', '2026-11-02T11:00:00.000Z', 'FORA_DA_EMPRESA'),
+      punchMem('saida_almoco', '2026-11-02T15:00:00.000Z', null),
+      punchMem('volta_almoco', '2026-11-02T16:00:00.000Z', null),
+      punchMem('saida', '2026-11-02T21:00:00.000Z', null));
+
+    const payload = buildCycleReportPayload('2026-11');
+    check('ciclo CRM: payload segue o protocolo (cycle/source/fileName)',
+      payload.cycle === '2026-11' && payload.source === 'ponto' && payload.fileName === 'ponto-2026-11.csv'
+      && !isNaN(new Date(payload.generatedAt)));
+    check('ciclo CRM: payload summary soma a equipe',
+      payload.summary.employees === 2 && payload.summary.workedMinutes === 540 && payload.summary.worked === '9h00'
+      && payload.summary.inconsistencies === 1 && payload.summary.absences > 0);
+    check('ciclo CRM: payload traz inconsistência detalhada com rótulo',
+      payload.summary.inconsistencyDetails.length === 1
+      && payload.summary.inconsistencyDetails[0].employeeName === 'Funcionária Ciclo'
+      && payload.summary.inconsistencyDetails[0].date === '2026-11-02'
+      && payload.summary.inconsistencyDetails[0].type === 'FORA_DA_EMPRESA'
+      && payload.summary.inconsistencyDetails[0].label === 'Fora da empresa');
+    const empPayload = payload.employees.find(e => e.email === 'ciclo@teste.com');
+    check('ciclo CRM: payload por funcionário completo',
+      !!empPayload && empPayload.worked === '9h00' && empPayload.workedMinutes === 540
+      && empPayload.presentDays === 1 && empPayload.scheduledWorkDays > 0 && empPayload.restDays > 0
+      && empPayload.inconsistencies === 1 && empPayload.overtimeMinutes === 0);
+    check('ciclo CRM: CSV do payload íntegro, com BOM e idêntico ao export',
+      payload.csv.startsWith('\uFEFF') && payload.csv.includes('funcionario;email;data')
+      && payload.csv.includes('ciclo@teste.com') && payload.csv.includes('RESUMO DO MÊS PARA O CONTADOR')
+      && payload.csv === buildMonthCsv('2026-11'));
+
+    let stubMode = 201, stubHits = 0, stubLast = null;
+    const stub = http.createServer((reqStub, resStub) => {
+      const chunks = [];
+      reqStub.on('data', c => chunks.push(c));
+      reqStub.on('end', () => {
+        stubHits++;
+        stubLast = { method: reqStub.method, url: reqStub.url, headers: reqStub.headers,
+          body: JSON.parse(Buffer.concat(chunks).toString('utf8')) };
+        resStub.writeHead(stubMode, { 'Content-Type': 'application/json' });
+        resStub.end(JSON.stringify(stubMode === 200 ? { duplicate: true } : stubMode === 201 ? { ok: true } : { error: 'recusado' }));
+      });
+    });
+    await new Promise(resolve => stub.listen(0, '127.0.0.1', resolve));
+    const stubUrl = `http://127.0.0.1:${stub.address().port}/api/integracao/ponto-relatorio`;
+    const SECRET = 'segredo-de-teste-123456';
+    try {
+      let d = await deliverCycleReport('2026-11', { url: stubUrl, secret: SECRET, actorId: 'u-gestor' });
+      check('ciclo CRM: entrega ok grava enviado', d.ok === true && d.status === 'enviado' && d.duplicate === false
+        && dbMem.crmDeliveries.find(x => x.cycle === '2026-11').status === 'enviado'
+        && dbMem.crmDeliveries.find(x => x.cycle === '2026-11').attempts === 1
+        && !!dbMem.crmDeliveries.find(x => x.cycle === '2026-11').sentAt);
+      check('ciclo CRM: stub recebeu POST do protocolo com segredo no header',
+        stubHits === 1 && stubLast.method === 'POST' && stubLast.url === '/api/integracao/ponto-relatorio'
+        && stubLast.headers['content-type'] === 'application/json'
+        && stubLast.headers['x-ss-integration-secret'] === SECRET
+        && stubLast.body.cycle === '2026-11' && stubLast.body.source === 'ponto'
+        && stubLast.body.csv.startsWith('\uFEFF') && stubLast.body.summary.employees === 2);
+      d = await deliverCycleReport('2026-11', { url: stubUrl, secret: SECRET });
+      check('ciclo CRM: já enviado não duplica sem force', d.ok === true && d.skipped === true && stubHits === 1);
+      stubMode = 200;
+      d = await deliverCycleReport('2026-11', { url: stubUrl, secret: SECRET, force: true });
+      check('ciclo CRM: reenvio manual com force aceita duplicate do CRM',
+        d.ok === true && d.status === 'enviado' && d.duplicate === true && stubHits === 2
+        && dbMem.crmDeliveries.find(x => x.cycle === '2026-11').attempts === 2);
+      d = await deliverCycleReport('2026-10', { url: stubUrl, secret: '' });
+      check('ciclo CRM: sem segredo não chama e fica pendente',
+        d.ok === false && d.notConfigured === true && d.status === 'pendente' && stubHits === 2
+        && dbMem.crmDeliveries.find(x => x.cycle === '2026-10').status === 'pendente'
+        && dbMem.crmDeliveries.find(x => x.cycle === '2026-10').attempts === 0);
+      d = await deliverCycleReport('2026-10', { url: stubUrl, secret: 'curto', force: true });
+      check('ciclo CRM: segredo curto (<16) também não chama', d.ok === false && d.notConfigured === true && stubHits === 2);
+      stubMode = 401;
+      d = await deliverCycleReport('2026-09', { url: stubUrl, secret: SECRET });
+      check('ciclo CRM: erro HTTP 401 registra erro sem vazar o segredo',
+        d.ok === false && d.status === 'erro' && /401/.test(d.error) && !d.error.includes(SECRET)
+        && dbMem.crmDeliveries.find(x => x.cycle === '2026-09').status === 'erro'
+        && dbMem.crmDeliveries.find(x => x.cycle === '2026-09').attempts === 1);
+      stubMode = 503;
+      d = await deliverCycleReport('2026-08', { url: stubUrl, secret: SECRET });
+      check('ciclo CRM: erro HTTP 503 registra erro amigável', d.ok === false && d.status === 'erro' && /503/.test(d.error));
+      d = await deliverCycleReport('2026-07', { url: 'http://127.0.0.1:1/api/integracao/ponto-relatorio', secret: SECRET });
+      check('ciclo CRM: falha de rede registra erro sem derrubar', d.ok === false && d.status === 'erro'
+        && dbMem.crmDeliveries.find(x => x.cycle === '2026-07').status === 'erro');
+      check('ciclo CRM: auditoria generated/sent/error registrada',
+        ['cycle-report.generated', 'cycle-report.sent', 'cycle-report.error']
+          .every(action => dbMem.audit.some(a => a.action === action))
+        && !dbMem.audit.some(a => (a.detail || '').includes(SECRET)));
+    } finally { stub.close(); }
   } catch (err) {
     failed++;
     console.log('ERRO inesperado:', err.message);
@@ -334,6 +460,9 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
     && page.includes('<link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png?v2">'));
   check('PWA: página registra o service worker no escopo /',
     page.includes("navigator.serviceWorker.register('/sw.js', { scope: '/' })"));
+  check('ciclo CRM: relatório mensal tem botão de fechar ciclo e status',
+    page.includes('Fechar ciclo e enviar ao CRM') && page.includes("post('/api/cycle-report/send', { month })")
+    && page.includes("api('/api/cycle-report/status')") && page.includes('id="cycleStatus"'));
 
   console.log(`\n${passed} testes aprovados, ${failed} falhas`);
   process.exit(failed ? 1 : 0);

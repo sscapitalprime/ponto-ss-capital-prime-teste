@@ -1,7 +1,8 @@
 # Ponto Eletrônico — SS Capital Prime
 
 Primeira versão de teste do ponto eletrônico da SS Capital Prime Empreendimentos,
-**separado do CRM** (o CRM só vai enxergar o resumo depois, numa etapa futura).
+**separado do CRM** — a ligação entre os dois é o envio automático do relatório
+de fim de ciclo (resumo + CSV) do ponto para a aba Administrativa do CRM.
 
 Node puro, zero dependências — mesmo padrão do CRM.
 
@@ -46,6 +47,16 @@ Node puro, zero dependências — mesmo padrão do CRM.
   (tolerância de 5 minutos na entrada) e faltas nos dias previstos de trabalho.
 - **Exportação CSV completa** do mês (abre no Excel) para o contador, em três blocos:
   batidas do mês (com FOLGA/TRABALHO), resumo do mês e horas por semana com alerta.
+- **Fechamento do ciclo no CRM (integração ponto → CRM):** ao subir o servidor e
+  de hora em hora, o ponto gera o relatório do **mês anterior** (resumo da equipe,
+  inconsistências e o mesmo CSV do contador) e envia ao CRM; falha fica registrada
+  e tenta de novo na próxima conferência, sem travar o ponto. O gestor também pode
+  fechar/reenviar na mão em **Relatório do mês → "Fechar ciclo e enviar ao CRM"**
+  (mês selecionado; o CRM é idempotente e não duplica ciclo já recebido). Cada
+  entrega fica registrada (`enviado`/`pendente`/`erro`, tentativas, último erro)
+  e na auditoria. Exige `SS_INTEGRATION_SECRET` (mín. 16 caracteres) com **o mesmo
+  valor no ponto e no CRM, só no ambiente do servidor** — sem ela, nada é enviado
+  e o ciclo fica `pendente` com aviso na tela do relatório.
 - **Logo embutida em base64 no `server.js`** (rota `/logo.png`), porque o push pelo
   conector não sobe binário. Para trocar a logo, regenere o bloco marcado a partir de
   `public/logo.png`.
@@ -85,6 +96,8 @@ Variáveis de ambiente:
 | `PONTO_DATA_DIR` | Pasta do banco `db.json` (padrão `./data`) |
 | `ACCESS_CODE` | Se definida, trava o link inteiro com código de acesso único da empresa (mesmo código do CRM): tela de código antes de qualquer tela/API, cookie assinado HttpOnly de 180 dias, rate limit nas tentativas |
 | `PONTO_SETUP_TOKEN` | Se definida, o primeiro acesso exige esse token (trava opcional para o link oficial) |
+| `SS_INTEGRATION_SECRET` | Segredo da integração ponto → CRM (mín. 16 caracteres): **mesmo valor no ponto e no CRM, só no ambiente** — nunca no código. Sem ela, o fechamento de ciclo fica pendente |
+| `CRM_REPORT_URL` | Opcional: endereço que recebe o relatório do ciclo no CRM (padrão `http://127.0.0.1:3000/api/integracao/ponto-relatorio`) |
 
 ## Limites desta versão — ler antes do uso oficial
 

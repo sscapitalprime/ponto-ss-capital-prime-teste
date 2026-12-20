@@ -3,6 +3,7 @@
    Registro de ponto imutável: batidas nunca são editadas nem apagadas.
    Correção = novo registro com justificativa + trilha de auditoria. */
 const http = require('http');
+const https = require('https');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
@@ -4206,10 +4207,10 @@ const PWA_PUBLIC_PATHS = new Set(['/manifest.webmanifest', '/sw.js', ...Object.k
 
 fs.mkdirSync(PHOTOS_DIR, { recursive: true, mode: 0o700 });
 
-function emptyDb() { return { users: [], punches: [], corrections: [], sessions: [], audit: [], settings: { companyLocation: null } }; }
+function emptyDb() { return { users: [], punches: [], corrections: [], sessions: [], audit: [], crmDeliveries: [], settings: { companyLocation: null } }; }
 let db;
 try { db = JSON.parse(fs.readFileSync(DB_FILE, 'utf8')); } catch { db = emptyDb(); }
-for (const k of ['users', 'punches', 'corrections', 'sessions', 'audit']) if (!Array.isArray(db[k])) db[k] = [];
+for (const k of ['users', 'punches', 'corrections', 'sessions', 'audit', 'crmDeliveries']) if (!Array.isArray(db[k])) db[k] = [];
 if (!db.settings || typeof db.settings !== 'object') db.settings = { companyLocation: null };
 
 let saveTimer = null;
@@ -4367,6 +4368,217 @@ function monthReport(user, month, includeLocation = false) { // month = 'YYYY-MM
       lateMinutes: totalLate, absences, presentDays, workedDays: presentDays,
       restDays: restDayCount, scheduledWorkDays, overtimeMinutes,
       overtime: fmtMinutes(overtimeMinutes), weeksOverLimit, inconsistencies: inconsistencyCount } };
+}
+
+/* ---- integração ponto -> CRM: relatório de fim de ciclo ----
+   Protocolo fixo: POST CRM_REPORT_URL com header x-ss-integration-secret
+   (SS_INTEGRATION_SECRET, mesmo valor no ponto e no CRM, só no ambiente).
+   O CRM responde 201 criado / 200 {duplicate:true} / 503 não configurado /
+   401 segredo errado. O envio nunca trava nem derruba o ponto. */
+const DEFAULT_CRM_REPORT_URL = 'http://127.0.0.1:3000/api/integracao/ponto-relatorio';
+const CRM_NOT_CONFIGURED_MSG = 'Integração com o CRM não configurada no servidor (SS_INTEGRATION_SECRET).';
+const cycleDeliveriesInFlight = new Set();
+function integrationConfigured(secret) {
+  const value = secret !== undefined ? secret : (process.env.SS_INTEGRATION_SECRET || '');
+  return typeof value === 'string' && value.length >= 16;
+}
+/* CSV mensal idêntico ao de /api/export.csv (mesmas linhas/colunas/BOM).
+   `reports` é reuso interno opcional para não recalcular o mês. */
+function buildMonthCsv(month, reports) {
+  const csvCell = value => {
+    const text = String(value ?? '');
+    return /[;"\r\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
+  };
+  const csvRow = values => values.map(csvCell).join(';');
+  const monthReports = reports || db.users.map(user => monthReport(user, month, true));
+  const lines = ['RELATÓRIO MENSAL DO PONTO — SS CAPITAL PRIME', `mes;${month}`, '',
+    'BATIDAS DO MÊS',
+    'funcionario;email;data;dia_semana;tipo_dia;entrada;saida_almoco;volta_almoco;saida;horas_trabalhadas;atraso_min;falta;batida_corrigida;distancia_maxima_empresa_m;inconsistencias'];
+  for (const report of monthReports) {
+    const user = report.user;
+    for (const day of report.days) {
+      const t = type => { const p = day.punches.find(x => x.type === type); return p ? p.time : ''; };
+      lines.push(csvRow([user.name, user.email, day.date, day.weekdayLabel,
+        day.isRestDay ? 'FOLGA' : 'TRABALHO', t('entrada'), t('saida_almoco'), t('volta_almoco'), t('saida'),
+        day.worked, day.lateMinutes, day.absent ? 'SIM' : '',
+        day.punches.some(p => p.corrected) ? 'SIM' : '',
+        day.punches.reduce((max, p) => Math.max(max, p.location && p.location.distanceMeters ? p.location.distanceMeters : 0), 0) || '',
+        [...new Set(day.inconsistencies)].join(' + ')]));
+    }
+  }
+  lines.push('', 'RESUMO DO MÊS PARA O CONTADOR',
+    'funcionario;email;mes;folgas_definidas;dias_previstos;dias_trabalhados;folgas_no_mes;faltas;atraso_min;horas_no_mes;horas_extras_semana;semanas_acima_do_limite;inconsistencias_no_mes');
+  for (const report of monthReports) {
+    const t = report.totals;
+    lines.push(csvRow([report.user.name, report.user.email, month,
+      report.user.restDayLabels.join(' e '), t.scheduledWorkDays, t.workedDays, t.restDays,
+      t.absences, t.lateMinutes, t.worked, t.overtime, t.weeksOverLimit, t.inconsistencies]));
+  }
+  lines.push('', 'HORAS POR SEMANA (segunda a domingo)',
+    'funcionario;email;semana_inicio;semana_fim;horas_na_semana;limite_semanal;horas_extras;alerta_limite');
+  for (const report of monthReports) {
+    for (const week of report.weeks) {
+      lines.push(csvRow([report.user.name, report.user.email, week.start, week.end,
+        week.worked, week.limit, week.overtime, week.overLimit ? 'ACIMA DO LIMITE' : '']));
+    }
+  }
+  return '\uFEFF' + lines.join('\r\n');
+}
+function buildCycleReportPayload(month) { // month = 'YYYY-MM' (ciclo)
+  const reports = db.users.map(user => monthReport(user, month, true));
+  const employees = reports.map(report => {
+    const t = report.totals;
+    return { name: report.user.name, email: report.user.email,
+      worked: t.worked, workedMinutes: t.workedMinutes, absences: t.absences,
+      lateMinutes: t.lateMinutes, overtime: t.overtime, overtimeMinutes: t.overtimeMinutes,
+      inconsistencies: t.inconsistencies, presentDays: t.presentDays,
+      scheduledWorkDays: t.scheduledWorkDays, restDays: t.restDays };
+  });
+  const inconsistencyDetails = [];
+  for (const report of reports) {
+    for (const day of report.days) {
+      for (const punch of day.punches) {
+        if (!punch.inconsistency || inconsistencyDetails.length >= 200) continue;
+        inconsistencyDetails.push({ employeeName: report.user.name, date: day.date,
+          type: punch.inconsistency,
+          label: INCONSISTENCY_LABELS[punch.inconsistency] || punch.inconsistency });
+      }
+    }
+  }
+  const sum = key => employees.reduce((total, e) => total + e[key], 0);
+  const workedMinutes = sum('workedMinutes'), overtimeMinutes = sum('overtimeMinutes');
+  return { cycle: month, generatedAt: nowIso(), source: 'ponto',
+    summary: { employees: employees.length, workedMinutes, worked: fmtMinutes(workedMinutes),
+      absences: sum('absences'), lateMinutes: sum('lateMinutes'),
+      overtimeMinutes, overtime: fmtMinutes(overtimeMinutes),
+      inconsistencies: sum('inconsistencies'), inconsistencyDetails },
+    employees, fileName: `ponto-${month}.csv`, csv: buildMonthCsv(month, reports) };
+}
+function postJsonToCrm(urlString, secret, payload) {
+  return new Promise((resolve, reject) => {
+    let target;
+    try { target = new URL(urlString); } catch {
+      const err = new Error('URL inválida'); err.code = 'CRM_INVALID_URL'; return reject(err);
+    }
+    if (target.protocol !== 'http:' && target.protocol !== 'https:') {
+      const err = new Error('URL inválida'); err.code = 'CRM_INVALID_URL'; return reject(err);
+    }
+    const body = JSON.stringify(payload);
+    const lib = target.protocol === 'https:' ? https : http;
+    const req = lib.request(target, { method: 'POST', timeout: 10000,
+      headers: { 'Content-Type': 'application/json', 'x-ss-integration-secret': secret,
+        'Content-Length': Buffer.byteLength(body) } }, res => {
+      const chunks = []; let size = 0;
+      res.on('data', chunk => { size += chunk.length; if (size <= 65536) chunks.push(chunk); });
+      res.on('end', () => {
+        let json = null;
+        try { json = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch {}
+        resolve({ status: res.statusCode, json });
+      });
+    });
+    req.on('timeout', () => {
+      const err = new Error('tempo esgotado'); err.code = 'CRM_TIMEOUT'; req.destroy(err);
+    });
+    req.on('error', reject);
+    req.end(body);
+  });
+}
+function safeSaveNow() {
+  try { saveNow(); } catch { console.error('cycle-report: falha ao salvar o registro de entrega'); }
+}
+function failCycleDelivery(record, actorId, message, httpStatus) {
+  record.status = 'erro'; record.lastError = message;
+  audit(actorId, 'cycle-report.error',
+    `Falha ao enviar o relatório do ciclo ${record.cycle} ao CRM: ${message}`);
+  safeSaveNow();
+  return { ok: false, status: 'erro', cycle: record.cycle, error: message,
+    ...(httpStatus ? { httpStatus } : {}), delivery: record };
+}
+/* Gera e entrega o relatório do ciclo ao CRM. Nunca rejeita: o resultado
+   volta como {ok, status, error?} e fica registrado em db.crmDeliveries
+   (um registro por ciclo). Sem force, ciclo já 'enviado' é pulado. */
+async function deliverCycleReport(month, { url, secret, actorId, force } = {}) {
+  const cycle = month;
+  const targetUrl = url || process.env.CRM_REPORT_URL || DEFAULT_CRM_REPORT_URL;
+  const secretValue = secret !== undefined ? secret : (process.env.SS_INTEGRATION_SECRET || '');
+  let record = db.crmDeliveries.find(d => d.cycle === cycle) || null;
+  if (record && record.status === 'enviado' && !force)
+    return { ok: true, skipped: true, status: 'enviado', cycle, duplicate: !!record.duplicate, delivery: record };
+  /* Repetição automática sem segredo: já está 'pendente' registrado; não
+     gera de novo nem enche a auditoria a cada hora/boot. */
+  if (!integrationConfigured(secretValue) && record && record.status === 'pendente'
+      && record.lastError === CRM_NOT_CONFIGURED_MSG && !force)
+    return { ok: false, notConfigured: true, status: 'pendente', cycle, error: CRM_NOT_CONFIGURED_MSG, delivery: record };
+  if (cycleDeliveriesInFlight.has(cycle))
+    return { ok: false, inProgress: true, status: record ? record.status : 'pendente', cycle,
+      error: 'Já existe um envio deste ciclo em andamento. Aguarde alguns segundos e confira o status.', delivery: record };
+  cycleDeliveriesInFlight.add(cycle);
+  try {
+    const payload = buildCycleReportPayload(cycle);
+    if (!record) {
+      record = { cycle, generatedAt: payload.generatedAt, sentAt: null, status: 'pendente',
+        attempts: 0, lastError: null, duplicate: false };
+      db.crmDeliveries.push(record);
+    }
+    record.generatedAt = payload.generatedAt;
+    audit(actorId || null, 'cycle-report.generated',
+      `Relatório do ciclo ${cycle} gerado para envio ao CRM (${payload.summary.employees} funcionário(s), ${payload.summary.inconsistencies} inconsistência(s))`);
+    if (!integrationConfigured(secretValue)) {
+      record.status = 'pendente'; record.lastError = CRM_NOT_CONFIGURED_MSG;
+      audit(actorId || null, 'cycle-report.error',
+        `Relatório do ciclo ${cycle} não enviado: ${CRM_NOT_CONFIGURED_MSG}`);
+      safeSaveNow();
+      return { ok: false, notConfigured: true, status: 'pendente', cycle, error: CRM_NOT_CONFIGURED_MSG, delivery: record };
+    }
+    record.attempts = (record.attempts || 0) + 1;
+    let response;
+    try { response = await postJsonToCrm(targetUrl, secretValue, payload); }
+    catch (err) {
+      const message = err && err.code === 'CRM_TIMEOUT'
+        ? 'Tempo esgotado ao enviar o relatório ao CRM (10s). Tente de novo em alguns minutos.'
+        : err && err.code === 'CRM_INVALID_URL'
+        ? 'URL do CRM inválida no servidor (CRM_REPORT_URL).'
+        : `Não foi possível falar com o CRM (${(err && err.code) || 'erro de rede'}). Tente de novo em alguns minutos.`;
+      return failCycleDelivery(record, actorId || null, message);
+    }
+    if (response.status === 200 || response.status === 201) {
+      record.status = 'enviado'; record.sentAt = nowIso(); record.lastError = null;
+      record.duplicate = !!(response.json && response.json.duplicate);
+      audit(actorId || null, 'cycle-report.sent',
+        `Relatório do ciclo ${cycle} enviado ao CRM${record.duplicate ? ' (o CRM já tinha este ciclo; duplicado ignorado)' : ''}`);
+      safeSaveNow();
+      return { ok: true, status: 'enviado', cycle, duplicate: record.duplicate, delivery: record };
+    }
+    const message = response.status === 401
+      ? 'O CRM recusou o envio: segredo de integração incorreto (401).'
+      : response.status === 503
+      ? 'O CRM ainda não está com a integração configurada (503).'
+      : `O CRM respondeu com erro ao receber o relatório (HTTP ${response.status}).`;
+    return failCycleDelivery(record, actorId || null, message, response.status);
+  } catch (err) {
+    console.error('cycle-report:', err && err.message);
+    if (record) return failCycleDelivery(record, actorId || null,
+      'Erro interno ao gerar/enviar o relatório do ciclo ao CRM.');
+    return { ok: false, status: 'erro', cycle, error: 'Erro interno ao gerar/enviar o relatório do ciclo ao CRM.' };
+  } finally { cycleDeliveriesInFlight.delete(cycle); }
+}
+function previousCycleMonth(now = new Date()) { // mês anterior ao atual, fuso da empresa
+  const [y, m] = partsInTz(now).date.slice(0, 7).split('-').map(Number);
+  return new Date(Date.UTC(y, m - 2, 1)).toISOString().slice(0, 7);
+}
+/* Gatilho automático: fecha o mês anterior (nunca o corrente) se ainda não
+   foi entregue. Falha fica registrada e tenta de novo na próxima hora/boot. */
+async function checkPreviousCycleDelivery() {
+  try {
+    if (!db.users.length) return null; // sistema ainda sem equipe: nada a fechar
+    const cycle = previousCycleMonth();
+    const record = db.crmDeliveries.find(d => d.cycle === cycle);
+    if (record && record.status === 'enviado') return null;
+    return await deliverCycleReport(cycle, { actorId: null });
+  } catch (err) {
+    console.error('cycle-report automático:', err && err.message);
+    return null;
+  }
 }
 
 /* ---- sessões ---- */
@@ -4774,46 +4986,28 @@ const server = http.createServer(async (req, res) => {
       if (!requireManager()) return;
       const month = /^\d{4}-\d{2}$/.test(url.searchParams.get('month') || '')
         ? url.searchParams.get('month') : partsInTz(new Date()).date.slice(0, 7);
-      const csvCell = value => {
-        const text = String(value ?? '');
-        return /[;"\r\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
-      };
-      const csvRow = values => values.map(csvCell).join(';');
-      const reports = db.users.map(user => monthReport(user, month, true));
-      const lines = ['RELATÓRIO MENSAL DO PONTO — SS CAPITAL PRIME', `mes;${month}`, '',
-        'BATIDAS DO MÊS',
-        'funcionario;email;data;dia_semana;tipo_dia;entrada;saida_almoco;volta_almoco;saida;horas_trabalhadas;atraso_min;falta;batida_corrigida;distancia_maxima_empresa_m;inconsistencias'];
-      for (const report of reports) {
-        const user = report.user;
-        for (const day of report.days) {
-          const t = type => { const p = day.punches.find(x => x.type === type); return p ? p.time : ''; };
-          lines.push(csvRow([user.name, user.email, day.date, day.weekdayLabel,
-            day.isRestDay ? 'FOLGA' : 'TRABALHO', t('entrada'), t('saida_almoco'), t('volta_almoco'), t('saida'),
-            day.worked, day.lateMinutes, day.absent ? 'SIM' : '',
-            day.punches.some(p => p.corrected) ? 'SIM' : '',
-            day.punches.reduce((max, p) => Math.max(max, p.location && p.location.distanceMeters ? p.location.distanceMeters : 0), 0) || '',
-            [...new Set(day.inconsistencies)].join(' + ')]));
-        }
-      }
-      lines.push('', 'RESUMO DO MÊS PARA O CONTADOR',
-        'funcionario;email;mes;folgas_definidas;dias_previstos;dias_trabalhados;folgas_no_mes;faltas;atraso_min;horas_no_mes;horas_extras_semana;semanas_acima_do_limite;inconsistencias_no_mes');
-      for (const report of reports) {
-        const t = report.totals;
-        lines.push(csvRow([report.user.name, report.user.email, month,
-          report.user.restDayLabels.join(' e '), t.scheduledWorkDays, t.workedDays, t.restDays,
-          t.absences, t.lateMinutes, t.worked, t.overtime, t.weeksOverLimit, t.inconsistencies]));
-      }
-      lines.push('', 'HORAS POR SEMANA (segunda a domingo)',
-        'funcionario;email;semana_inicio;semana_fim;horas_na_semana;limite_semanal;horas_extras;alerta_limite');
-      for (const report of reports) {
-        for (const week of report.weeks) {
-          lines.push(csvRow([report.user.name, report.user.email, week.start, week.end,
-            week.worked, week.limit, week.overtime, week.overLimit ? 'ACIMA DO LIMITE' : '']));
-        }
-      }
+      const csv = buildMonthCsv(month);
       audit(me.id, 'export.csv', `${me.name} exportou o CSV de ${month}`); save();
-      return send(res, 200, '\uFEFF' + lines.join('\r\n'), 'text/csv; charset=utf-8',
+      return send(res, 200, csv, 'text/csv; charset=utf-8',
         { 'Content-Disposition': `attachment; filename="ponto-${month}.csv"` });
+    }
+
+    /* fechamento do ciclo no CRM (gestor): envio manual força o reenvio;
+       o CRM é idempotente e protege ciclo já aprovado/enviado por lá */
+    if (pathname === '/api/cycle-report/send' && req.method === 'POST') {
+      if (!requireManager()) return;
+      const month = String(body.month || '');
+      if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month))
+        return send(res, 400, { error: 'Informe o mês do ciclo no formato AAAA-MM.' });
+      const result = await deliverCycleReport(month, { actorId: me.id, force: true });
+      return send(res, 200, { ok: result.ok, status: result.status, cycle: result.cycle,
+        duplicate: !!result.duplicate, notConfigured: !!result.notConfigured,
+        error: result.error || null, delivery: result.delivery || null });
+    }
+    if (pathname === '/api/cycle-report/status' && req.method === 'GET') {
+      if (!requireManager()) return;
+      return send(res, 200, { configured: integrationConfigured(),
+        deliveries: db.crmDeliveries.slice(-36).reverse() });
     }
 
     /* correção com justificativa — nunca apaga nem edita a batida original */
@@ -4852,5 +5046,9 @@ const server = http.createServer(async (req, res) => {
 
 if (require.main === module) {
   server.listen(PORT, () => console.log(`Ponto SS Capital Prime rodando em http://localhost:${PORT}`));
+  /* fecha o ciclo do mês anterior ao subir e confere de hora em hora,
+     sem travar o servidor (falha tenta de novo na próxima conferência) */
+  checkPreviousCycleDelivery();
+  setInterval(checkPreviousCycleDelivery, 60 * 60 * 1000).unref();
 }
-module.exports = { server, PUNCH_TYPES, PUNCH_LABELS, WEEKDAY_LABELS, fmtMinutes, partsInTz, weeklyLimitMinutes, normalizeRestDays, parsePunchPhoto, MAX_PHOTO_BYTES, distanceMeters, normalizeCompanyLocation, parsePunchLocation, assessPunchLocation, INCONSISTENCY_LABELS, DEFAULT_RADIUS_METERS };
+module.exports = { server, PUNCH_TYPES, PUNCH_LABELS, WEEKDAY_LABELS, fmtMinutes, partsInTz, weeklyLimitMinutes, normalizeRestDays, parsePunchPhoto, MAX_PHOTO_BYTES, distanceMeters, normalizeCompanyLocation, parsePunchLocation, assessPunchLocation, INCONSISTENCY_LABELS, DEFAULT_RADIUS_METERS, buildMonthCsv, buildCycleReportPayload, deliverCycleReport, getDb: () => db };
