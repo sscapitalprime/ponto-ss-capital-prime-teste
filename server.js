@@ -2763,7 +2763,7 @@ function readSmallBody(req) {
 /* Retorna true se a requisição foi tratada pela trava. */
 async function accessGate(req, res, pathname) {
   if (!ACCESS_CODE || accessCookieOk(req)) return false;
-  if (req.method === 'GET' && (pathname === '/logo.png' || PWA_PUBLIC_PATHS.has(pathname))) return false;
+  if ((req.method === 'GET' || req.method === 'HEAD') && (pathname === '/logo.png' || PWA_PUBLIC_PATHS.has(pathname))) return false;
   const ip = (req.socket && req.socket.remoteAddress) || 'sem-ip';
   if (pathname === '/access-code' && req.method === 'POST') {
     const rec = accessAttempts.get(ip);
@@ -2801,6 +2801,7 @@ function send(res, status, body, type = 'application/json; charset=utf-8', extra
   const data = type.startsWith('application/json') ? JSON.stringify(body) : body;
   res.writeHead(status, { 'Content-Type': type, 'X-Content-Type-Options': 'nosniff',
     'X-Frame-Options': 'DENY', 'Referrer-Policy': 'no-referrer', 'Cache-Control': 'no-store', ...extra });
+  if (res.req && res.req.method === 'HEAD') return res.end(); // HEAD: só cabeçalhos
   res.end(data);
 }
 function readBody(req) {
@@ -2822,18 +2823,18 @@ const server = http.createServer(async (req, res) => {
     const pathname = url.pathname;
     if (await accessGate(req, res, pathname)) return;
 
-    if (pathname === '/logo.png' && req.method === 'GET') {
+    if (pathname === '/logo.png' && (req.method === 'GET' || req.method === 'HEAD')) {
       return send(res, 200, LOGO_PNG, 'image/png', { 'Cache-Control': 'public, max-age=86400' });
     }
-    if (pathname === '/manifest.webmanifest' && req.method === 'GET') {
+    if (pathname === '/manifest.webmanifest' && (req.method === 'GET' || req.method === 'HEAD')) {
       return send(res, 200, JSON.stringify(PWA_MANIFEST), 'application/manifest+json; charset=utf-8',
         { 'Cache-Control': 'public, max-age=3600' });
     }
-    if (pathname === '/sw.js' && req.method === 'GET') {
+    if (pathname === '/sw.js' && (req.method === 'GET' || req.method === 'HEAD')) {
       return send(res, 200, SERVICE_WORKER_JS, 'text/javascript; charset=utf-8',
         { 'Cache-Control': 'no-cache', 'Service-Worker-Allowed': '/' });
     }
-    if (req.method === 'GET' && PWA_ICONS[pathname]) {
+    if ((req.method === 'GET' || req.method === 'HEAD') && PWA_ICONS[pathname]) {
       return send(res, 200, PWA_ICONS[pathname], 'image/png',
         { 'Cache-Control': 'public, max-age=31536000, immutable' });
     }

@@ -268,6 +268,8 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
       sw.includes("if (request.mode === 'navigate')") && sw.includes('event.respondWith(fetch(request))'));
     check('PWA: SW atualiza sem prender versão velha (skipWaiting + limpa cache antigo)',
       sw.includes('self.skipWaiting()') && sw.includes('caches.delete(k)') && sw.includes('self.clients.claim()'));
+    const headRes = await fetch(BASE + '/manifest.webmanifest', { method: 'HEAD' });
+    check('PWA: HEAD do manifest responde 200 sem corpo', headRes.status === 200 && (await headRes.text()) === '');
 
     /* trava de código de acesso (ACCESS_CODE): servidor extra com código de teste */
     const gateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ponto-gate-'));
