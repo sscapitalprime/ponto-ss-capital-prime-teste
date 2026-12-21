@@ -98,6 +98,7 @@
       <div class="clock" id="clock">--:--:--</div>
       <div class="date" id="date"></div>
       <button class="punch" id="punchBtn" onclick="punch()">Bater ponto</button>
+      <button class="ghost hidden" id="closeDayBtn" style="width:100%;margin-top:10px;padding:14px" onclick="closeDayPunch()">Encerrar o dia agora (folga curta, sem almoço)</button>
       <div class="today" id="todaySlots"></div>
     </section>
 
@@ -127,6 +128,7 @@
           <div><select id="nu-rest1"></select></div>
           <div><select id="nu-rest2"></select></div>
         </div>
+        <p class="small" style="margin-top:6px">Padrão da casa: segunda a sexta, 08:00–18:00 com almoço flexível de 2h no plantão de vendas (ex.: 11:00–13:00 num dia, 13:00–15:00 em outro, conforme o movimento), 8h por dia e 40h por semana, com sábado e domingo de folga.</p>
         <button class="primary" onclick="createUser()">Cadastrar</button>
         <h2 style="margin-top:26px">Equipe cadastrada</h2>
         <div id="usersTable" style="margin-top:12px"></div>
@@ -134,7 +136,7 @@
 
       <section id="tab-report" class="card hidden">
         <h2>Relatório mensal para o contador</h2>
-        <p class="small" style="margin-top:6px">Escala 5x2: dois dias de folga por semana. Alerta quando a semana passa de 42h (40h a partir de 16/12/2027).</p>
+        <p class="small" style="margin-top:6px">Escala 5x2: segunda a sexta, 08:00–18:00 com almoço flexível de 2h (o início varia conforme o plantão, sem ser atraso), 8h por dia e 40h por semana; sábado e domingo de folga. Intervalo menor que 2h aparece para conferência. Alerta quando a semana passa do limite vigente. Folga trabalhada gera saldo a compensar; sair mais cedo ou entrar mais tarde num dia de trabalho abate o saldo.</p>
         <div class="row" style="margin-top:10px">
           <div><label>Mês</label><input id="rep-month" type="month" onchange="renderCycleStatus()"></div>
           <div><label>&nbsp;</label><button class="primary" style="margin-top:0" onclick="loadReport()">Ver relatório</button></div>
@@ -245,6 +247,7 @@ function renderApp() {
   const btn = $('punchBtn');
   if (state.nextPunch) { btn.disabled = false; btn.textContent = 'Bater ' + state.nextPunchLabel.toLowerCase(); }
   else { btn.disabled = true; btn.textContent = 'Pontos de hoje completos ✓'; }
+  $('closeDayBtn').classList.toggle('hidden', !state.canCloseDay);
   const labels = { entrada: 'Entrada', saida_almoco: 'Saída almoço', volta_almoco: 'Volta almoço', saida: 'Saída' };
   $('todaySlots').innerHTML = Object.keys(labels).map(type => {
     const p = (state.today.punches || []).find(x => x.type === type);
@@ -287,12 +290,17 @@ function getLocation() {
       { enableHighAccuracy: true, timeout: 15000, maximumAge: 30000 });
   });
 }
-async function punch() {
+let punchCloseDay = false;
+function closeDayPunch() {
+  if (confirm('Encerrar o dia agora, sem almoço? Esta batida entra como saída e o dia fica fechado (ex.: sábado curto).')) punch(true);
+}
+async function punch(closeDay = false) {
+  punchCloseDay = closeDay === true;
   /* localização nunca bloqueia a batida: sem GPS, registra marcado como inconsistência */
   try { punchLocation = await getLocation(); }
   catch (e) { punchLocation = null; }
   capturedPhoto = null;
-  $('camTitle').textContent = 'Foto para bater ' + (state.nextPunchLabel || 'o ponto').toLowerCase();
+  $('camTitle').textContent = 'Foto para bater ' + (punchCloseDay ? 'saída (encerrar o dia)' : (state.nextPunchLabel || 'o ponto').toLowerCase());
   $('camPreview').classList.add('hidden'); $('camVideo').classList.remove('hidden');
   $('camConfirmRow').classList.add('hidden'); $('camShoot').classList.remove('hidden'); $('camFileBtn').classList.remove('hidden');
   $('camModal').classList.remove('hidden');
@@ -329,7 +337,7 @@ function shootPhoto() {
   if (!video.videoWidth) { showMsg('A câmera ainda está abrindo. Aguarde um instante.'); return; }
   showCaptured(shrinkToDataUrl(video, video.videoWidth, video.videoHeight, IS_IOS));
 }
-function retakePhoto() { closeCamera(); punch(); }
+function retakePhoto() { closeCamera(); punch(punchCloseDay); }
 document.addEventListener('change', e => {
   if (e.target.id !== 'camFile' || !e.target.files[0]) return;
   const img = new Image();
@@ -340,7 +348,7 @@ async function confirmPunch() {
   if (!capturedPhoto) { showMsg('Foto obrigatória: tire uma foto para bater o ponto.'); return; }
   $('camConfirm').disabled = true;
   try {
-    const r = await post('/api/punch', { photo: capturedPhoto, location: punchLocation });
+    const r = await post('/api/punch', { photo: capturedPhoto, location: punchLocation, closeDay: punchCloseDay });
     closeCamera();
     showMsg(r.warning || `${r.punch.label} registrada às ${r.punch.time}, com foto, a ${r.punch.distanceMeters} m da empresa. Bom trabalho!`, !r.warning);
     await load();
@@ -391,7 +399,7 @@ async function loadTeam() {
         const sit = !row.punches.length ? '<span class="absent">Sem batida</span>'
           : row.inconsistencies && row.inconsistencies.length ? `<span class="absent">⚠ ${row.inconsistencies.length} inconsistência(s)</span>`
           : row.lateMinutes ? `<span class="late">Atraso ${row.lateMinutes} min</span>` : '<span class="good">No horário</span>';
-        return `<tr><td><b>${esc(row.user.name)}</b><br><span class="small">${esc(row.user.scheduleStart)}–${esc(row.user.scheduleEnd)}</span></td><td>${times}</td><td>${row.worked}</td><td>${sit}</td></tr>`;
+        return `<tr><td><b>${esc(row.user.name)}</b><br><span class="small">${esc(row.user.scheduleStart)}–${esc(row.user.scheduleEnd)} · almoço flexível 2h</span></td><td>${times}</td><td>${row.worked}</td><td>${sit}</td></tr>`;
       }).join('') + '</table>';
   } catch (e) { showMsg(e.message); }
 }
@@ -401,7 +409,7 @@ async function loadUsers() {
     const options = selected => WEEKDAYS.map((label, day) => `<option value="${day}" ${day === selected ? 'selected' : ''}>${label}</option>`).join('');
     $('usersTable').innerHTML = '<table><tr><th>Nome</th><th>Horário</th><th>Folgas 5x2</th><th></th></tr>' +
       r.users.map(u => `<tr><td><b>${esc(u.name)}</b><br><span class="small">${esc(u.email)} · ${u.role === 'manager' ? 'Gestor' : 'Funcionário'}${u.active ? '' : ' · desativado'}</span></td>
-        <td>${esc(u.scheduleStart)}–${esc(u.scheduleEnd)}</td>
+        <td>${esc(u.scheduleStart)}–${esc(u.scheduleEnd)}<br><span class="small">almoço flexível de 2h</span></td>
         <td><div class="row"><select id="rest1-${u.id}">${options(u.restDays[0])}</select><select id="rest2-${u.id}">${options(u.restDays[1])}</select></div></td>
         <td><button class="ghost" onclick="saveRestDays('${u.id}')">Salvar folgas</button><br><br><button class="ghost" onclick="toggleUser('${u.id}')">${u.active ? 'Desativar' : 'Ativar'}</button></td></tr>`).join('') + '</table>';
   } catch (e) { showMsg(e.message); }
@@ -411,7 +419,8 @@ async function createUser() {
     const restDays = [Number($('nu-rest1').value), Number($('nu-rest2').value)];
     if (restDays[0] === restDays[1]) throw new Error('Escolha 2 dias de folga diferentes para a escala 5x2.');
     await post('/api/users', { name: $('nu-name').value, email: $('nu-email').value, password: $('nu-pass').value,
-      scheduleStart: $('nu-start').value, scheduleEnd: $('nu-end').value, role: $('nu-role').value, restDays });
+      scheduleStart: $('nu-start').value, scheduleEnd: $('nu-end').value,
+      role: $('nu-role').value, restDays });
     showMsg('Funcionário cadastrado. Passe o e-mail e a senha inicial para ele.', true);
     $('nu-name').value = $('nu-email').value = $('nu-pass').value = '';
     loadUsers(); loadTeam();
@@ -437,18 +446,20 @@ function reportHtml(report) {
     const status = d.inconsistencies && d.inconsistencies.length ? `<span class="absent">⚠ ${[...new Set(d.inconsistencies)].join(' + ')}</span>`
       : d.isRestDay ? '<span class="good">FOLGA</span>'
       : d.absent ? '<span class="absent">FALTA</span>'
-      : d.lateMinutes ? `<span class="late">${d.lateMinutes} min</span>` : '';
+      : d.lateMinutes ? `<span class="late">atraso ${d.lateMinutes} min</span>` : '';
+    const lunchNote = d.lunchAlert ? `<br><span class="absent">⚠ almoço ${d.lunchMinutes} min (&lt; 2h)</span>` : '';
     return `<tr><td>${d.date.slice(8)}/${d.date.slice(5, 7)}<br><span class="small">${esc(d.weekdayLabel)}</span></td><td>${byType('entrada')}</td><td>${byType('saida_almoco')}</td>
-      <td>${byType('volta_almoco')}</td><td>${byType('saida')}</td><td>${d.worked}</td><td>${status}</td></tr>`;
+      <td>${byType('volta_almoco')}</td><td>${byType('saida')}</td><td>${d.worked}</td><td>${d.compensationCounted ? esc(d.compensation) : '—'}</td><td>${status}${lunchNote}</td></tr>`;
   }).join('');
   const weekRows = report.weeks.map(w => `<tr><td>${w.start.slice(8)}/${w.start.slice(5, 7)} a ${w.end.slice(8)}/${w.end.slice(5, 7)}</td>
     <td>${w.worked}</td><td>${w.limit}</td><td>${w.overtime}</td>
     <td>${w.overLimit ? '<span class="absent">ACIMA DO LIMITE</span>' : '<span class="good">OK</span>'}</td></tr>`).join('');
   return `<h3 style="margin:14px 0 6px">${esc(report.user.name)}</h3>
     <p class="small">Folgas: <b>${esc(report.user.restDayLabels.join(' e '))}</b> · Dias trabalhados: <b>${t.workedDays}</b> de ${t.scheduledWorkDays} previstos · Folgas no mês: <b>${t.restDays}</b> · Faltas: <b>${t.absences}</b></p>
-    <p class="small">Horas no mês: <b>${t.worked}</b> · Horas extras na semana: <b>${t.overtime}</b> · Atrasos: <b>${t.lateMinutes} min</b>${t.weeksOverLimit ? ` · <span class="absent">${t.weeksOverLimit} semana(s) acima do limite</span>` : ''}${t.inconsistencies ? ` · <span class="absent">⚠ ${t.inconsistencies} inconsistência(s) de localização</span>` : ''}</p>
+    <p class="small">Horas no mês: <b>${t.worked}</b> · Horas extras na semana: <b>${t.overtime}</b> · Atrasos: <b>${t.lateMinutes} min</b>${t.weeksOverLimit ? ` · <span class="absent">${t.weeksOverLimit} semana(s) acima do limite</span>` : ''}${t.inconsistencies ? ` · <span class="absent">⚠ ${t.inconsistencies} inconsistência(s) de localização</span>` : ''}${t.lunchShortDays ? ` · <span class="absent">⚠ ${t.lunchShortDays} dia(s) com almoço menor que 2h</span>` : ''}</p>
+    <p class="small">Saldo de compensação: gerado <b>${t.compensationCredit}</b> · compensado no mês <b>${t.compensationOffset}</b> · <b>saldo a compensar ${t.compensationPending}</b>${t.compensationBalanceMinutes < 0 ? ` (saldo ${t.compensationBalance}: compensou a mais)` : ''}${t.compensationAlert ? `<br><span class="absent">⚠ ${esc(t.compensationAlertLabel)}</span>` : t.compensationPendingMinutes > 0 ? ' — compensar ainda neste mês (sair mais cedo ou entrar mais tarde)' : ''}</p>
     <div style="overflow-x:auto"><table><tr><th>Semana</th><th>Horas</th><th>Limite</th><th>Extras</th><th></th></tr>${weekRows}</table></div>
-    <div style="overflow-x:auto"><table><tr><th>Dia</th><th>Entrada</th><th>Almoço</th><th>Volta</th><th>Saída</th><th>Horas</th><th></th></tr>${rows}</table></div>
+    <div style="overflow-x:auto"><table><tr><th>Dia</th><th>Entrada</th><th>Almoço</th><th>Volta</th><th>Saída</th><th>Horas</th><th>Saldo</th><th></th></tr>${rows}</table></div>
     <p class="small">* batida corrigida com justificativa (original preservada na auditoria).</p>`;
 }
 async function loadReport() {

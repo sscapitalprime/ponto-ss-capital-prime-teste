@@ -10,12 +10,13 @@ const PORT = 3399;
 const BASE = `http://127.0.0.1:${PORT}`;
 const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ponto-ss-test-'));
 process.env.PONTO_DATA_DIR = dataDir;
+const crypto = require('crypto');
 /* integração com o CRM: teste nunca usa segredo/URL reais do ambiente —
    o servidor de teste sobe sem segredo (gatilho automático não chama nada)
    e as entregas são exercitadas contra um stub HTTP local */
 delete process.env.SS_INTEGRATION_SECRET;
 delete process.env.CRM_REPORT_URL;
-const { weeklyLimitMinutes, normalizeRestDays, parsePunchPhoto, distanceMeters, normalizeCompanyLocation, parsePunchLocation, assessPunchLocation, DEFAULT_RADIUS_METERS, buildMonthCsv, buildCycleReportPayload, deliverCycleReport, getDb } = require('../server.js');
+const { weeklyLimitMinutes, normalizeRestDays, parsePunchPhoto, distanceMeters, normalizeCompanyLocation, parsePunchLocation, assessPunchLocation, DEFAULT_RADIUS_METERS, DEFAULT_SCHEDULE, LUNCH_MINUTES, lunchAssessment, expectedWorkMinutes, compensationForDay, compensationTotals, buildMonthCsv, buildCycleReportPayload, deliverCycleReport, getDb } = require('../server.js');
 const PHOTO = 'data:image/jpeg;base64,' + Buffer.concat([Buffer.from([0xff,0xd8,0xff,0xe0]), Buffer.alloc(300, 7), Buffer.from([0xff,0xd9])]).toString('base64');
 const COMPANY = { latitude: -3.8, longitude: -49.67 };
 const NEAR = { latitude: -3.8005, longitude: -49.6705, accuracy: 12 }; // ~78 m
@@ -67,6 +68,60 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
     check('assess: sem GPS marca SEM_LOCALIZACAO', assessPunchLocation({ ...COMPANY, radiusMeters: 150 }, null).inconsistency === 'SEM_LOCALIZACAO');
     check('assess: sem configuração marca LOCALIZACAO_NAO_CONFIGURADA', assessPunchLocation(null, NEAR).inconsistency === 'LOCALIZACAO_NAO_CONFIGURADA');
 
+    /* saldo de compensação — exemplo do gestor: sábado (folga) 9h–10h30 = +1h30,
+       compensado saindo 1h30 mais cedo OU entrando 1h30 mais tarde na semana.
+       Jornada padrão 08:00–18:00, almoço flexível de 2h => esperadas
+       8h (480 min) por dia, 40h na semana de segunda a sexta. */
+    const comp = (over) => compensationForDay({ isRestDay: false, workedMinutes: 480, expectedMinutes: 480,
+      punchTypes: ['entrada', 'saida_almoco', 'volta_almoco', 'saida'], date: '2026-11-09', today: '2026-11-30', ...over });
+    const asDay = c => ({ compensationCounted: c.counted, compensationMinutes: c.minutes });
+    check('horário padrão da casa: 08:00–18:00, almoço flexível de 2h, sem turma fixa',
+      DEFAULT_SCHEDULE.start === '08:00' && DEFAULT_SCHEDULE.end === '18:00'
+      && DEFAULT_SCHEDULE.lunchMinutes === 120 && LUNCH_MINUTES === 120);
+    check('jornada esperada padrão = 8h/dia e 40h/semana (seg–sex)',
+      expectedWorkMinutes({ scheduleStart: '08:00', scheduleEnd: '18:00' }) === 480
+      && expectedWorkMinutes({}) * 5 === 40 * 60);
+    check('almoço 11:00–13:00 num dia e 13:00–15:00 em outro: 2h nos dois, sem alerta',
+      lunchAssessment('2026-11-09T14:00:00.000Z', '2026-11-09T16:00:00.000Z').minutes === 120
+      && lunchAssessment('2026-11-09T14:00:00.000Z', '2026-11-09T16:00:00.000Z').alert === false
+      && lunchAssessment('2026-11-10T16:00:00.000Z', '2026-11-10T18:00:00.000Z').minutes === 120
+      && lunchAssessment('2026-11-10T16:00:00.000Z', '2026-11-10T18:00:00.000Z').alert === false);
+    check('intervalo de almoço menor que 2h é marcado para conferência',
+      lunchAssessment('2026-11-11T15:00:00.000Z', '2026-11-11T16:00:00.000Z').minutes === 60
+      && lunchAssessment('2026-11-11T15:00:00.000Z', '2026-11-11T16:00:00.000Z').shortMinutes === 60
+      && lunchAssessment('2026-11-11T15:00:00.000Z', '2026-11-11T16:00:00.000Z').alert === true
+      && lunchAssessment(null, null).alert === false);
+    check('jornada esperada nunca negativa', expectedWorkMinutes({ scheduleStart: '08:00', scheduleEnd: '08:30' }) === 0);
+    const sabado = comp({ isRestDay: true, workedMinutes: 90, expectedMinutes: 0, punchTypes: ['entrada', 'saida'], date: '2026-11-07' });
+    check('sábado 9h–10h30 gera saldo de +1h30', sabado.counted && sabado.minutes === 90);
+    const sabadoAntigo = comp({ isRestDay: true, workedMinutes: 90, expectedMinutes: 0, punchTypes: ['entrada', 'saida_almoco'], date: '2026-11-07' });
+    check('sábado curto antigo (2ª batida no almoço, dia passado) também gera +1h30', sabadoAntigo.counted && sabadoAntigo.minutes === 90);
+    const saiuCedo = comp({ workedMinutes: 390 }); // 08–11 + 13–16:30 (almoço 11–13)
+    check('sair 1h30 mais cedo abate 1h30 do saldo', saiuCedo.counted && saiuCedo.minutes === -90);
+    check('sábado + sair mais cedo zera o saldo do mês',
+      compensationTotals([asDay(sabado), asDay(saiuCedo)], '2026-11', '2026-11-30').compensationPendingMinutes === 0);
+    const entrouTarde = comp({ workedMinutes: 390, date: '2026-11-10' }); // 09:30–13 + 15–18 (almoço 13–15)
+    check('entrar 1h30 mais tarde também abate 1h30 e zera o saldo',
+      entrouTarde.minutes === -90 && compensationTotals([asDay(sabado), asDay(entrouTarde)], '2026-11', '2026-11-30').compensationBalanceMinutes === 0);
+    const falta = comp({ workedMinutes: 0, punchTypes: [] });
+    check('falta não mexe no saldo', !falta.counted && falta.minutes === 0
+      && compensationTotals([asDay(sabado), asDay(falta)], '2026-11', '2026-12-01').compensationPendingMinutes === 90);
+    check('dia em andamento (só entrada, hoje) não distorce o saldo',
+      !comp({ workedMinutes: 0, punchTypes: ['entrada'], date: '2026-11-30' }).counted);
+    check('dia incompleto passado (voltou do almoço, sem saída) fica fora do saldo',
+      !comp({ workedMinutes: 240, punchTypes: ['entrada', 'saida_almoco', 'volta_almoco'] }).counted);
+    const mesFechado = compensationTotals([asDay(sabado)], '2026-11', '2026-12-01');
+    check('mês fechando com saldo positivo gera alerta para o contador',
+      mesFechado.compensationAlert === true && mesFechado.compensationPendingMinutes === 90
+      && mesFechado.compensationPending === '1h30' && /contador/.test(mesFechado.compensationAlertLabel));
+    const mesCorrente = compensationTotals([asDay(sabado)], '2026-11', '2026-11-30');
+    check('mês corrente com saldo positivo mostra pendente sem alerta de fechamento',
+      mesCorrente.compensationAlert === false && mesCorrente.compensationPendingMinutes === 90);
+    check('totais do mês: gerado, compensado e saldo formatados',
+      (() => { const t = compensationTotals([asDay(sabado), asDay(saiuCedo)], '2026-11', '2026-12-01');
+        return t.compensationCreditMinutes === 90 && t.compensationCredit === '1h30'
+          && t.compensationOffsetMinutes === 90 && t.compensationOffset === '1h30' && t.compensationAlert === false; })());
+
     let r = await req('GET', '/api/state');
     check('estado inicial pede setup', r.json.needsSetup === true);
     check('sem login não bate ponto', (await req('POST', '/api/punch', { body: {} })).status === 401);
@@ -86,6 +141,9 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
     check('gestor cadastra funcionário', r.status === 201 && r.json.user.role === 'employee');
     const employeeId = r.json.user.id;
     check('funcionário nasce na escala 5x2 com 2 folgas', JSON.stringify(r.json.user.restDays) === '[0,6]' && r.json.user.workdays.length === 5);
+    check('funcionário nasce 08:00–18:00 com almoço flexível de 2h (sem turma fixa)',
+      r.json.user.scheduleStart === '08:00' && r.json.user.scheduleEnd === '18:00'
+      && r.json.user.lunchMinutes === 120 && !('lunchShift' in r.json.user));
     r = await req('POST', '/api/users', { cookie: managerCookie, body: { name: 'Sem Folga', email: 'semfolga@teste.com', password: 'senha-inicial-1', restDays: [6] } });
     check('cadastro com 1 folga é bloqueado', r.status === 400);
     r = await req('POST', '/api/users/rest-days', { cookie: managerCookie, body: { userId: employeeId, restDays: [0, 1] } });
@@ -335,22 +393,136 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
       check('rate limit nas tentativas do código', gr.status === 429);
     } finally { gate.kill(); fs.rmSync(gateDir, { recursive: true, force: true }); }
 
+    /* folga curta pela API: 2ª batida encerra o dia como saída (sem almoço) */
+    const todayWeekday = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 }[
+      new Intl.DateTimeFormat('en-US', { timeZone: 'America/Belem', weekday: 'short' }).format(new Date())];
+    r = await req('POST', '/api/users', { cookie: managerCookie, body: { name: 'Folga Curta', email: 'folgacurta@teste.com', password: 'senha-inicial-3', scheduleStart: '08:00', scheduleEnd: '18:00', restDays: [todayWeekday, (todayWeekday + 1) % 7] } });
+    const folgaId = r.json.user.id;
+    r = await req('POST', '/api/login', { body: { email: 'folgacurta@teste.com', password: 'senha-inicial-3' } });
+    const folgaCookie = r.cookie;
+    r = await req('POST', '/api/punch', { cookie: folgaCookie, body: { photo: PHOTO, location: NEAR, closeDay: true } });
+    check('encerrar sem almoço na 1ª batida é recusado', r.status === 400);
+    r = await req('POST', '/api/punch', { cookie: folgaCookie, body: { photo: PHOTO, location: NEAR } });
+    check('folga curta: entrada registrada', r.status === 201 && r.json.punch.type === 'entrada' && r.json.canCloseDay === true);
+    r = await req('GET', '/api/state', { cookie: folgaCookie });
+    check('estado oferece encerrar o dia na folga curta', r.json.canCloseDay === true && r.json.nextPunch === 'saida_almoco');
+    r = await req('POST', '/api/punch', { cookie: folgaCookie, body: { photo: PHOTO, location: NEAR, closeDay: true } });
+    check('folga curta: 2ª batida encerra como saída', r.status === 201 && r.json.punch.type === 'saida' && r.json.nextPunch === null);
+    r = await req('POST', '/api/punch', { cookie: folgaCookie, body: { photo: PHOTO, location: NEAR } });
+    check('depois de encerrar a folga curta não bate mais', r.status === 409);
+    r = await req('GET', '/api/report?userId=' + folgaId, { cookie: managerCookie });
+    const folgaDay = r.json.reports[0].days.find(d => d.punches.length === 2);
+    check('relatório da folga curta conta o saldo do dia encerrado',
+      !!folgaDay && folgaDay.isRestDay && folgaDay.compensationCounted === true && folgaDay.compensationMinutes === folgaDay.workedMinutes);
+
+    /* integração do saldo: banco semeado de novembro/2026 (mês já fechado).
+       Compensou: sábado 07/11 9h–10h30 (+1h30), segunda 09/11 saiu 1h30 mais
+       cedo (−1h30), terça 10/11 falta (não mexe), quarta 11/11 jornada cheia.
+       Não compensou: sábado 07/11 9h–10h30 no registro antigo (saída p/ almoço)
+       e segunda cheia => fecha o mês com +1h30 e alerta. Horas em UTC (Belem = UTC−3). */
+    const compDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ponto-comp-'));
+    const hash = pw => { const salt = crypto.randomBytes(16).toString('hex');
+      return `scrypt$${salt}$${crypto.scryptSync(pw, salt, 64).toString('hex')}`; };
+    const mkUser = (name, email, role) => ({ id: crypto.randomUUID(), name, email, passwordHash: hash('senha-comp-123'),
+      role, active: true, scheduleStart: '08:00', scheduleEnd: '18:00',
+      restDays: [0, 6], workdays: [1, 2, 3, 4, 5],
+      createdAt: '2026-11-01T12:00:00.000Z' });
+    const gestorComp = mkUser('Gestor Comp', 'gestor-comp@teste.com', 'manager');
+    const compensou = mkUser('Compensou Teste', 'compensou@teste.com', 'employee');
+    const naoCompensou = mkUser('Nao Compensou Teste', 'naocompensou@teste.com', 'employee');
+    const flexivel = mkUser('Almoço Flexível Teste', 'flexivel@teste.com', 'employee');
+    const punch = (user, type, at) => ({ id: crypto.randomUUID(), userId: user.id, type, at, source: 'web',
+      location: { latitude: null, longitude: null, accuracy: null, distanceMeters: null, radiusMeters: 150, inconsistency: null },
+      photo: { file: 'seed.jpg', mime: 'image/jpeg', size: 100, sha256: 'seed' } });
+    const punches = [
+      punch(compensou, 'entrada', '2026-11-07T12:00:00.000Z'), punch(compensou, 'saida', '2026-11-07T13:30:00.000Z'),
+      punch(compensou, 'entrada', '2026-11-09T11:00:00.000Z'), punch(compensou, 'saida_almoco', '2026-11-09T14:00:00.000Z'),
+      punch(compensou, 'volta_almoco', '2026-11-09T16:00:00.000Z'), punch(compensou, 'saida', '2026-11-09T19:30:00.000Z'),
+      punch(compensou, 'entrada', '2026-11-11T11:00:00.000Z'), punch(compensou, 'saida_almoco', '2026-11-11T14:00:00.000Z'),
+      punch(compensou, 'volta_almoco', '2026-11-11T16:00:00.000Z'), punch(compensou, 'saida', '2026-11-11T21:00:00.000Z'),
+      punch(naoCompensou, 'entrada', '2026-11-07T12:00:00.000Z'), punch(naoCompensou, 'saida_almoco', '2026-11-07T13:30:00.000Z'),
+      punch(naoCompensou, 'entrada', '2026-11-09T11:00:00.000Z'), punch(naoCompensou, 'saida_almoco', '2026-11-09T14:00:00.000Z'),
+      punch(naoCompensou, 'volta_almoco', '2026-11-09T16:00:00.000Z'), punch(naoCompensou, 'saida', '2026-11-09T21:00:00.000Z'),
+      /* mesmo vendedor, almoço flexível: segunda 11:00–13:00, terça 13:00–15:00,
+         quarta só 12:00–13:00 (intervalo curto, para conferência) — Belem = UTC−3 */
+      punch(flexivel, 'entrada', '2026-11-09T11:00:00.000Z'), punch(flexivel, 'saida_almoco', '2026-11-09T14:00:00.000Z'),
+      punch(flexivel, 'volta_almoco', '2026-11-09T16:00:00.000Z'), punch(flexivel, 'saida', '2026-11-09T21:00:00.000Z'),
+      punch(flexivel, 'entrada', '2026-11-10T11:00:00.000Z'), punch(flexivel, 'saida_almoco', '2026-11-10T16:00:00.000Z'),
+      punch(flexivel, 'volta_almoco', '2026-11-10T18:00:00.000Z'), punch(flexivel, 'saida', '2026-11-10T21:00:00.000Z'),
+      punch(flexivel, 'entrada', '2026-11-11T11:00:00.000Z'), punch(flexivel, 'saida_almoco', '2026-11-11T15:00:00.000Z'),
+      punch(flexivel, 'volta_almoco', '2026-11-11T16:00:00.000Z'), punch(flexivel, 'saida', '2026-11-11T21:00:00.000Z'),
+    ];
+    fs.writeFileSync(path.join(compDir, 'db.json'), JSON.stringify(
+      { users: [gestorComp, compensou, naoCompensou, flexivel], punches, corrections: [], sessions: [], audit: [], settings: { companyLocation: null } }));
+    const compServer = spawn(process.execPath, [path.join(__dirname, '..', 'server.js')], {
+      env: { ...process.env, PORT: '3397', PONTO_DATA_DIR: compDir, SS_INTEGRATION_SECRET: '', CRM_REPORT_URL: '' }, stdio: ['ignore', 'pipe', 'pipe'] });
+    try {
+      const C = 'http://127.0.0.1:3397';
+      for (let i = 0; i < 50; i++) { try { const r0 = await fetch(C + '/api/state'); if (r0.ok) break; } catch {} await sleep(100); }
+      const login = await fetch(C + '/api/login', { method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Ponto': '1' },
+        body: JSON.stringify({ email: 'gestor-comp@teste.com', password: 'senha-comp-123' }) });
+      const compCookie = (login.headers.get('set-cookie') || '').split(';')[0];
+      const repRes = await fetch(C + '/api/report?month=2026-11', { headers: { Cookie: compCookie } });
+      const reports = (await repRes.json()).reports;
+      const repA = reports.find(x => x.user.email === 'compensou@teste.com');
+      const repB = reports.find(x => x.user.email === 'naocompensou@teste.com');
+      const dayA = d => repA.days.find(x => x.date === d);
+      check('integração: sábado 9h–10h30 no relatório = +90 min de saldo',
+        dayA('2026-11-07').compensationMinutes === 90 && dayA('2026-11-07').compensation === '+1h30');
+      check('integração: sair 1h30 mais cedo na segunda = −90 min',
+        dayA('2026-11-09').compensationMinutes === -90 && dayA('2026-11-09').compensation === '-1h30');
+      check('integração: falta de terça não entra no saldo',
+        dayA('2026-11-10').absent === true && dayA('2026-11-10').compensationCounted === false);
+      check('integração: quem compensou fecha o mês zerado, sem alerta',
+        repA.totals.compensationCreditMinutes === 90 && repA.totals.compensationOffsetMinutes === 90
+        && repA.totals.compensationPendingMinutes === 0 && repA.totals.compensationAlert === false);
+      check('integração: quem não compensou fecha com 1h30 e alerta ao contador',
+        repB.totals.compensationPendingMinutes === 90 && repB.totals.compensationPending === '1h30'
+        && repB.totals.compensationAlert === true && /contador/.test(repB.totals.compensationAlertLabel));
+      const repF = reports.find(x => x.user.email === 'flexivel@teste.com');
+      const dayF = d => repF.days.find(x => x.date === d);
+      check('integração: mesmo vendedor almoçando 11–13h num dia = 8h, sem atraso/alerta',
+        dayF('2026-11-09').workedMinutes === 480 && dayF('2026-11-09').lunchMinutes === 120
+        && dayF('2026-11-09').lateMinutes === 0 && dayF('2026-11-09').lunchAlert === false
+        && dayF('2026-11-09').compensationMinutes === 0);
+      check('integração: mesmo vendedor almoçando 13–15h em outro dia = 8h, sem atraso/alerta',
+        dayF('2026-11-10').workedMinutes === 480 && dayF('2026-11-10').lunchMinutes === 120
+        && dayF('2026-11-10').lateMinutes === 0 && dayF('2026-11-10').lunchAlert === false
+        && dayF('2026-11-10').compensationMinutes === 0);
+      check('integração: intervalo de 1h aparece para conferência, sem bloquear',
+        dayF('2026-11-11').lunchMinutes === 60 && dayF('2026-11-11').lunchAlert === true
+        && dayF('2026-11-11').lunchShortMinutes === 60
+        && repF.totals.lunchShortDays === 1 && repF.totals.lunchShortMinutes === 60);
+      const csvRes = await fetch(C + '/api/export.csv?month=2026-11', { headers: { Cookie: compCookie } });
+      const csv = await csvRes.text();
+      check('CSV traz colunas de saldo sem quebrar as existentes',
+        csv.includes('funcionario;email;data') && csv.includes('saldo_compensacao_min;saldo_compensacao')
+        && csv.includes('saldo_a_compensar_min;saldo_a_compensar;alerta_saldo_compensacao'));
+      check('CSV traz intervalo de almoço e alerta de intervalo menor que 2h',
+        csv.includes('intervalo_almoco_min;alerta_intervalo_almoco')
+        && csv.includes('INTERVALO DE ALMOÇO MENOR QUE 2H'));
+      check('CSV marca alerta de saldo positivo não compensado',
+        csv.includes('SALDO POSITIVO NÃO COMPENSADO') && csv.includes('CONFERIR COM O CONTADOR'));
+      check('CSV traz saldo do sábado e compensado no mês',
+        csv.includes(';90;+1h30') && csv.includes('compensado_no_mes'));
+    } finally { compServer.kill(); fs.rmSync(compDir, { recursive: true, force: true }); }
     /* integração ponto -> CRM: payload e entrega contra stub HTTP local.
        Semeia o banco em memória deste processo (getDb) — o servidor de
        teste já cumpriu seu papel e o banco descartável é apagado no fim. */
     const http = require('http');
     const dbMem = getDb();
-    const mkUser = (name, email, role) => ({ id: 'u-' + email, name, email, role, active: true,
+    const mkCycleUser = (name, email, role) => ({ id: 'u-' + email, name, email, role, active: true,
       scheduleStart: '08:00', scheduleEnd: '18:00', restDays: [0, 6], workdays: [1, 2, 3, 4, 5] });
-    const empMem = mkUser('Funcionária Ciclo', 'ciclo@teste.com', 'employee');
-    dbMem.users.push(mkUser('Gestor Ciclo', 'gestor-ciclo@teste.com', 'manager'), empMem);
+    const empMem = mkCycleUser('Funcionária Ciclo', 'ciclo@teste.com', 'employee');
+    dbMem.users.push(mkCycleUser('Gestor Ciclo', 'gestor-ciclo@teste.com', 'manager'), empMem);
     const punchMem = (type, at, inconsistency) => ({ id: 'p-' + type, userId: empMem.id, type, at,
       source: 'web', location: { latitude: -3.81, longitude: -49.67, accuracy: 10,
         distanceMeters: inconsistency ? 1100 : 50, radiusMeters: 150, inconsistency }, photo: null });
-    /* 2026-11-02 (segunda) 08:00-12:00 e 13:00-18:00 em America/Belem = 9h */
+    /* 2026-11-02 (segunda) almoço 11:00-13:00: 08:00-11:00 e 13:00-18:00 em America/Belem = 8h */
     dbMem.punches.push(
       punchMem('entrada', '2026-11-02T11:00:00.000Z', 'FORA_DA_EMPRESA'),
-      punchMem('saida_almoco', '2026-11-02T15:00:00.000Z', null),
+      punchMem('saida_almoco', '2026-11-02T14:00:00.000Z', null),
       punchMem('volta_almoco', '2026-11-02T16:00:00.000Z', null),
       punchMem('saida', '2026-11-02T21:00:00.000Z', null));
 
@@ -359,7 +531,7 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
       payload.cycle === '2026-11' && payload.source === 'ponto' && payload.fileName === 'ponto-2026-11.csv'
       && !isNaN(new Date(payload.generatedAt)));
     check('ciclo CRM: payload summary soma a equipe',
-      payload.summary.employees === 2 && payload.summary.workedMinutes === 540 && payload.summary.worked === '9h00'
+      payload.summary.employees === 2 && payload.summary.workedMinutes === 480 && payload.summary.worked === '8h00'
       && payload.summary.inconsistencies === 1 && payload.summary.absences > 0);
     check('ciclo CRM: payload traz inconsistência detalhada com rótulo',
       payload.summary.inconsistencyDetails.length === 1
@@ -369,13 +541,16 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
       && payload.summary.inconsistencyDetails[0].label === 'Fora da empresa');
     const empPayload = payload.employees.find(e => e.email === 'ciclo@teste.com');
     check('ciclo CRM: payload por funcionário completo',
-      !!empPayload && empPayload.worked === '9h00' && empPayload.workedMinutes === 540
+      !!empPayload && empPayload.worked === '8h00' && empPayload.workedMinutes === 480
       && empPayload.presentDays === 1 && empPayload.scheduledWorkDays > 0 && empPayload.restDays > 0
       && empPayload.inconsistencies === 1 && empPayload.overtimeMinutes === 0);
     check('ciclo CRM: CSV do payload íntegro, com BOM e idêntico ao export',
       payload.csv.startsWith('\uFEFF') && payload.csv.includes('funcionario;email;data')
       && payload.csv.includes('ciclo@teste.com') && payload.csv.includes('RESUMO DO MÊS PARA O CONTADOR')
       && payload.csv === buildMonthCsv('2026-11'));
+    check('ciclo CRM: CSV do payload mantém colunas de saldo de compensação',
+      payload.csv.includes('saldo_compensacao_min;saldo_compensacao')
+      && payload.csv.includes('saldo_a_compensar_min;saldo_a_compensar;alerta_saldo_compensacao'));
 
     let stubMode = 201, stubHits = 0, stubLast = null;
     const stub = http.createServer((reqStub, resStub) => {
@@ -555,6 +730,13 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
     && page.includes('<link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png?v2">'));
   check('PWA: página registra o service worker no escopo /',
     page.includes("navigator.serviceWorker.register('/sw.js', { scope: '/' })"));
+  check('página oferece encerrar folga curta sem almoço', page.includes('closeDayBtn') && page.includes('folga curta, sem almoço') && page.includes('closeDay: punchCloseDay'));
+  check('relatório da página mostra saldo a compensar e alerta', page.includes('Saldo de compensação') && page.includes('saldo a compensar') && page.includes('compensationAlertLabel'));
+  check('página de cadastro nasce 08:00–18:00 com almoço flexível de 2h, sem turma fixa',
+    page.includes('id="nu-start" type="time" value="08:00"')
+    && page.includes('id="nu-end" type="time" value="18:00"')
+    && page.includes('almoço flexível de 2h')
+    && !page.includes('nu-lunch-shift') && !page.includes('Plantão A') && !page.includes('Plantão B'));
   check('ciclo CRM: relatório mensal tem botão de fechar ciclo e status',
     page.includes('Fechar ciclo e enviar ao CRM') && page.includes("post('/api/cycle-report/send', { month })")
     && page.includes("api('/api/cycle-report/status')") && page.includes('id="cycleStatus"'));

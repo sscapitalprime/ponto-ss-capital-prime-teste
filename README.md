@@ -10,8 +10,15 @@ Node puro, zero dependências — mesmo padrão do CRM.
 
 - **Primeiro acesso:** quem entra primeiro cria a conta de gestor (senha mínima de 12 caracteres).
 - **Gestor cadastra funcionários** com e-mail de login, senha inicial, horário previsto
-  de entrada/saída, tipo (funcionário ou gestor) e os **2 dias de folga da escala 5x2**
-  (padrão domingo e sábado; pode alterar depois, com registro em auditoria).
+  de entrada/saída, tipo (funcionário ou gestor) e os **2 dias de folga da
+  escala 5x2** (folgas podem ser alteradas depois, com registro em auditoria).
+  **Padrão da casa (decisão de 2026-12-20): segunda a sexta, 08:00–18:00 com
+  almoço flexível de 2h no plantão de vendas — sem turma fixa: num dia o
+  vendedor almoça 11:00–13:00, em outro 13:00–15:00, conforme o movimento,
+  sempre respeitando as 2h de intervalo —, 8h/dia, 40h/semana, sábado e
+  domingo de folga.** O início do almoço variar não é atraso nem
+  inconsistência; intervalo menor que 2h aparece no relatório/CSV para
+  conferência, sem bloquear a batida.
   Pode desativar/ativar sem apagar histórico.
 - **Bater ponto** pelo celular ou computador: entrada → saída para o almoço → volta → saída,
   sempre nessa ordem, com **data e hora do servidor** (o funcionário não escolhe a hora).
@@ -37,16 +44,36 @@ Node puro, zero dependências — mesmo padrão do CRM.
   Correção só pelo gestor, como **registro novo com justificativa obrigatória**; a batida
   original continua guardada e o relatório marca a corrigida com `*`.
 - **Trilha de auditoria:** login, batidas, cadastro, correção e exportação ficam registrados.
-- **Escala 5x2:** dois dias de repouso por semana por funcionário, definidos pelo gestor.
+- **Escala 5x2:** segunda a sexta no padrão acima, dois dias de repouso por semana
+  por funcionário (padrão sábado e domingo), definidos pelo gestor.
   Jornada máxima semanal considerada: **42h até 15/12/2027** e **40h a partir de
   16/12/2027**. Semana de segunda a domingo; numa semana que cruza a virada, vale o
   limite vigente no domingo.
+- **Saldo de compensação** (decisão do gestor: compensar em vez de pagar hora extra):
+  dia de **folga trabalhado** soma as horas trabalhadas como saldo a compensar
+  (ex.: sábado 9h–10h30 fechando venda = **+1h30**); dia de trabalho encerrado soma
+  **trabalhado − jornada esperada**, onde jornada esperada =
+  (saída prevista − entrada prevista) − 2h de intervalo de almoço (início
+  flexível), nunca negativa — assim, no padrão 08:00–18:00, a jornada esperada
+  é de **8h/dia (40h/semana)** e
+  **sair 1h30 mais cedo ou entrar 1h30 mais tarde abate o saldo**. **Falta não entra
+  no saldo** (continua contada à parte). Só conta dia **encerrado** (com saída
+  registrada, ou folga curta antiga entrada → saída para o almoço em dia já passado);
+  dia em andamento ou incompleto fica fora até encerrar/corrigir, para não distorcer.
+  Na **folga curta**, a 2ª batida pode encerrar o dia como **saída, sem almoço**
+  (botão "Encerrar o dia agora" após a entrada, só em dia de folga; em dia de
+  trabalho o fluxo de 4 batidas continua igual).
 - **Relatório mensal para o contador** por funcionário: dias trabalhados, dias previstos,
   folgas no mês, batidas do dia, horas trabalhadas, **horas por semana com alerta
   "ACIMA DO LIMITE"**, horas extras semanais (acima do limite), atrasos
-  (tolerância de 5 minutos na entrada) e faltas nos dias previstos de trabalho.
+  (tolerância de 5 minutos na entrada; o início do almoço é flexível e intervalo menor que 2h é marcado para conferência), faltas nos dias previstos de trabalho e o
+  **saldo de compensação do mês** (gerado, compensado e saldo a compensar, em minutos
+  e formatado, com o saldo de cada dia). Mês já fechado com saldo positivo não
+  compensado mostra **alerta para conferir com o contador** (sem compensação, é o
+  que pode virar hora extra).
 - **Exportação CSV completa** do mês (abre no Excel) para o contador, em três blocos:
-  batidas do mês (com FOLGA/TRABALHO), resumo do mês e horas por semana com alerta.
+  batidas do mês (com FOLGA/TRABALHO e saldo de compensação do dia), resumo do mês
+  (com saldo gerado/compensado/a compensar e alerta) e horas por semana com alerta.
 - **Fechamento do ciclo no CRM (integração ponto → CRM):** ao subir o servidor e
   de hora em hora, o ponto gera o relatório do **mês anterior** (resumo da equipe,
   inconsistências e o mesmo CSV do contador) e envia ao CRM; falha fica registrada
@@ -116,6 +143,10 @@ Variáveis de ambiente:
   com o contador e/ou advogado trabalhista** da empresa: enquadramento do sistema,
   acordo/convenção coletiva, regras de tolerância, banco de horas, horas extras,
   adicional noturno, atestados e faltas justificadas (ainda não tratados aqui).
+  O **saldo de compensação é só um controle interno de conferência**: compensação/
+  banco de horas tem regras próprias (acordo, prazo para compensar, limites) e
+  precisa dessa validação — o alerta de saldo positivo não promete conformidade
+  legal nem substitui o cálculo do contador.
 - Faltas aqui = dia previsto de trabalho (fora das 2 folgas) sem batida. **Atestado médico e justificativa de falta**
   ainda não têm tela própria (hoje, só via correção/auditoria do gestor).
 - Banco em arquivo JSON local: serve para teste e equipe pequena com **instância única**.

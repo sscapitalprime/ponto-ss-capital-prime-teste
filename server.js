@@ -21,7 +21,15 @@ const PUNCH_TYPES = ['entrada', 'saida_almoco', 'volta_almoco', 'saida'];
 const PUNCH_LABELS = { entrada: 'Entrada', saida_almoco: 'Saída para o almoço', volta_almoco: 'Volta do almoço', saida: 'Saída' };
 const TOLERANCE_MIN = 5; // tolerância de atraso na entrada (minutos)
 const WEEKDAY_LABELS = ['domingo', 'segunda-feira', 'terça-feira', 'quarta-feira', 'quinta-feira', 'sexta-feira', 'sábado'];
-const DEFAULT_REST_DAYS = [0, 6]; // escala 5x2: dois dias de repouso por semana
+const DEFAULT_REST_DAYS = [0, 6]; // escala 5x2: sábado e domingo de folga
+// Horário padrão da SS (decisão do gestor em 2026-12-20): segunda a sexta,
+// 08:00–18:00 com almoço FLEXÍVEL de 2h (plantão de vendas, sem turma fixa):
+// num dia o vendedor almoça 11:00–13:00, em outro 13:00–15:00, conforme o
+// movimento, sempre respeitando as 2h de intervalo = 8h/dia, 40h/semana,
+// sábado e domingo de folga. O início do almoço variar NÃO é atraso nem
+// inconsistência; intervalo menor que 2h aparece no relatório para
+// conferência, sem bloquear a batida.
+const DEFAULT_SCHEDULE = { start: '08:00', end: '18:00', lunchMinutes: 120 };
 // Jornada máxima semanal da escala 5x2 informada para esta atualização:
 // 42h até 15/12/2027; 40h a partir de 16/12/2027.
 function weeklyLimitMinutes(dateStr) { return dateStr <= '2027-12-15' ? 42 * 60 : 40 * 60; }
@@ -1530,8 +1538,10 @@ const LOGO_PNG = Buffer.from(LOGO_PNG_BASE64, 'base64');
 
 /* ---- PWA: instalar na tela inicial ----
    Manifest, ícones e service worker embutidos no server.js (o push pelo
-   conector só sobe texto UTF-8, igual à logo). Ícones gerados do símbolo SS
-   de public/logo.png sobre o azul-marinho --bg (#060f1e) do CSS. Para trocar
+   conector só sobe texto UTF-8, igual à logo). Ícones: símbolo SS da logo
+   sobre o azul-marinho, com faixa branca "PONTO" + relógio embaixo
+   (diferenciado do CRM, que usa faixa dourada "CRM" + gráfico, porque
+   os dois ficaram iguais na tela inicial — Flavio, 2026-12-19). Para trocar
    os ícones, regenere os blocos base64 abaixo e suba a PWA_VERSION: a versão
    nova descarta o cache antigo no aparelho, sem prender versão velha. */
 const PWA_VERSION = 'v2';
@@ -4253,7 +4263,8 @@ function audit(actorId, action, detail) {
 function publicUser(u) {
   const restDays = restDaysOf(u);
   return { id: u.id, name: u.name, email: u.email, role: u.role, active: u.active !== false,
-    scheduleStart: u.scheduleStart || '08:00', scheduleEnd: u.scheduleEnd || '18:00',
+    scheduleStart: u.scheduleStart || DEFAULT_SCHEDULE.start, scheduleEnd: u.scheduleEnd || DEFAULT_SCHEDULE.end,
+    lunchMinutes: LUNCH_MINUTES,
     restDays, restDayLabels: restDays.map(d => WEEKDAY_LABELS[d]), workdays: workdaysOf(u) };
 }
 
@@ -4272,6 +4283,62 @@ function fmtMinutes(total) {
   const sign = total < 0 ? '-' : ''; const abs = Math.abs(Math.round(total));
   return `${sign}${Math.floor(abs / 60)}h${String(abs % 60).padStart(2, '0')}`;
 }
+function fmtSignedMinutes(total) { return (total > 0 ? '+' : '') + fmtMinutes(total); }
+
+/* ---- saldo de compensação (decisão do gestor: compensar, não pagar hora extra) ----
+   Dia de folga trabalhado soma as horas trabalhadas como saldo a compensar;
+   dia de trabalho encerrado soma (trabalhado − jornada esperada), então sair
+   mais cedo ou entrar mais tarde abate o saldo. Falta (dia de trabalho sem
+   batida) NÃO entra no saldo. Só conta dia ENCERRADO: com saída registrada
+   (inclui o encerramento curto da folga, entrada → saída) ou, no registro
+   antigo de folga curta, entrada → saída para o almoço em dia já passado.
+   Dia em andamento ou incompleto (ex.: voltou do almoço e não bateu a saída)
+   fica fora até encerrar/corrigir, para não distorcer o saldo. */
+const LUNCH_MINUTES = DEFAULT_SCHEDULE.lunchMinutes; // intervalo de almoço combinado: 2h, início flexível
+function expectedWorkMinutes(user) {
+  return Math.max(0, minutesOf(user.scheduleEnd || DEFAULT_SCHEDULE.end)
+    - minutesOf(user.scheduleStart || DEFAULT_SCHEDULE.start) - LUNCH_MINUTES);
+}
+/* Intervalo de almoço do dia: o que importa é a DURAÇÃO (2h), não a hora em
+   que começou. Menor que o combinado (além da tolerância) fica marcado para
+   conferência no relatório/CSV, sem bloquear batida nenhuma. */
+function lunchAssessment(saidaAlmocoAt, voltaAlmocoAt) {
+  if (!saidaAlmocoAt || !voltaAlmocoAt) return { minutes: null, shortMinutes: 0, alert: false };
+  const minutes = Math.round((new Date(voltaAlmocoAt) - new Date(saidaAlmocoAt)) / 60000);
+  const shortMinutes = Math.max(0, LUNCH_MINUTES - minutes);
+  return { minutes, shortMinutes, alert: shortMinutes > TOLERANCE_MIN };
+}
+function compensationForDay({ isRestDay, workedMinutes, expectedMinutes, punchTypes, date, today }) {
+  const types = new Set(punchTypes || []);
+  const notCounted = { counted: false, minutes: 0 };
+  if (!types.size || date > today) return notCounted; // falta/folga sem batida e dia futuro não mexem no saldo
+  const closedWithSaida = types.has('entrada') && types.has('saida');
+  const shortRestDayPast = isRestDay && date < today && types.has('entrada') && types.has('saida_almoco')
+    && !types.has('volta_almoco') && !types.has('saida');
+  if (!closedWithSaida && !shortRestDayPast) return notCounted; // em andamento/incompleto
+  const worked = Math.max(0, Math.round(workedMinutes || 0));
+  return { counted: true, minutes: isRestDay ? worked : worked - Math.max(0, expectedMinutes || 0) };
+}
+function compensationTotals(days, month, today) {
+  let creditMinutes = 0, offsetMinutes = 0;
+  for (const day of days || []) {
+    if (!day.compensationCounted) continue;
+    if (day.compensationMinutes > 0) creditMinutes += day.compensationMinutes;
+    else offsetMinutes += -day.compensationMinutes;
+  }
+  const balanceMinutes = creditMinutes - offsetMinutes;
+  const pendingMinutes = Math.max(0, balanceMinutes);
+  const monthClosed = month < today.slice(0, 7);
+  const alert = monthClosed && balanceMinutes > 0;
+  return { compensationCreditMinutes: creditMinutes, compensationCredit: fmtMinutes(creditMinutes),
+    compensationOffsetMinutes: offsetMinutes, compensationOffset: fmtMinutes(offsetMinutes),
+    compensationBalanceMinutes: balanceMinutes, compensationBalance: fmtSignedMinutes(balanceMinutes),
+    compensationPendingMinutes: pendingMinutes, compensationPending: fmtMinutes(pendingMinutes),
+    compensationMonthClosed: monthClosed, compensationAlert: alert,
+    compensationAlertLabel: alert
+      ? 'SALDO A COMPENSAR NÃO COMPENSADO NO MÊS — conferir com o contador (sem compensação, pode virar hora extra)'
+      : null };
+}
 
 /* horário efetivo da batida (correção mais recente, se houver) */
 function effectivePunch(punch) {
@@ -4286,7 +4353,16 @@ function punchesOf(userId, dateStr) {
 }
 function nextPunchType(userId, dateStr) {
   const done = punchesOf(userId, dateStr).map(p => p.type);
+  if (done.includes('saida')) return null; // dia encerrado (inclusive folga curta sem almoço)
   return PUNCH_TYPES.find(t => !done.includes(t)) || null;
+}
+/* Folga curta (ex.: sábado 9h–10h30 fechando venda): na 2ª batida de um dia
+   de folga, o funcionário pode encerrar o dia como saída, sem passar pelo
+   almoço. Em dia de trabalho o fluxo de 4 batidas continua igual. */
+function canCloseDay(user, dateStr) {
+  if (!restDaysOf(user).includes(weekdayOf(dateStr))) return false;
+  const done = punchesOf(user.id, dateStr).map(p => p.type);
+  return done.length === 1 && done[0] === 'entrada';
 }
 
 function daySummary(user, dateStr, includeLocation = false) {
@@ -4297,12 +4373,26 @@ function daySummary(user, dateStr, includeLocation = false) {
   if (byType.entrada && byType.saida_almoco) worked += (new Date(byType.saida_almoco.at) - new Date(byType.entrada.at)) / 60000;
   if (byType.volta_almoco && byType.saida) worked += (new Date(byType.saida.at) - new Date(byType.volta_almoco.at)) / 60000;
   if (!byType.saida_almoco && byType.entrada && byType.saida) worked = (new Date(byType.saida.at) - new Date(byType.entrada.at)) / 60000;
-  let late = 0;
-  if (byType.entrada) {
-    const diff = partsInTz(new Date(byType.entrada.at)).minutes - minutesOf(user.scheduleStart);
+  let late = 0, earlyLeave = 0;
+  const isRest = restDaysOf(user).includes(weekdayOf(dateStr));
+  if (byType.entrada && !isRest) {
+    const diff = partsInTz(new Date(byType.entrada.at)).minutes - minutesOf(user.scheduleStart || DEFAULT_SCHEDULE.start);
     if (diff > TOLERANCE_MIN) late = diff;
   }
-  return { date: dateStr, punches: punches.map(p => ({ id: p.id, type: p.type, label: PUNCH_LABELS[p.type],
+  if (byType.saida && !isRest) {
+    const diff = minutesOf(user.scheduleEnd || DEFAULT_SCHEDULE.end) - partsInTz(new Date(byType.saida.at)).minutes;
+    if (diff > TOLERANCE_MIN) earlyLeave = diff;
+  }
+  const lunch = isRest ? { minutes: null, shortMinutes: 0, alert: false }
+    : lunchAssessment(byType.saida_almoco && byType.saida_almoco.at, byType.volta_almoco && byType.volta_almoco.at);
+  const isRestDay = restDaysOf(user).includes(weekdayOf(dateStr));
+  const expectedMinutes = isRestDay ? 0 : expectedWorkMinutes(user);
+  const compensation = compensationForDay({ isRestDay, workedMinutes: worked, expectedMinutes,
+    punchTypes: punches.map(p => p.type), date: dateStr, today: partsInTz(new Date()).date });
+  return { date: dateStr, expectedMinutes, expected: fmtMinutes(expectedMinutes),
+    compensationCounted: compensation.counted, compensationMinutes: compensation.minutes,
+    compensation: compensation.counted ? fmtSignedMinutes(compensation.minutes) : null,
+    punches: punches.map(p => ({ id: p.id, type: p.type, label: PUNCH_LABELS[p.type],
       time: partsInTz(new Date(p.at)).time.slice(0, 5), at: p.at, corrected: !!p.corrected,
       hasPhoto: !!p.photo, photoUrl: p.photo ? `/api/punch-photo?id=${p.id}` : null,
       inconsistency: p.location ? (p.location.inconsistency || null) : null,
@@ -4310,7 +4400,9 @@ function daySummary(user, dateStr, includeLocation = false) {
       location: includeLocation && p.location ? p.location : null })),
     inconsistencies: punches.filter(p => p.location && p.location.inconsistency)
       .map(p => p.location.inconsistency),
-    workedMinutes: Math.round(worked), worked: fmtMinutes(worked), lateMinutes: late };
+    workedMinutes: Math.round(worked), worked: fmtMinutes(worked), lateMinutes: late,
+    earlyLeaveMinutes: earlyLeave, lunchMinutes: lunch.minutes,
+    lunchShortMinutes: lunch.shortMinutes, lunchAlert: lunch.alert };
 }
 
 function addDays(dateStr, amount) {
@@ -4344,7 +4436,7 @@ function monthReport(user, month, includeLocation = false) { // month = 'YYYY-MM
   const daysInMonth = new Date(Date.UTC(y, m, 0)).getUTCDate();
   const today = partsInTz(new Date()).date;
   const restDays = restDaysOf(user);
-  const days = []; let totalWorked = 0, totalLate = 0, absences = 0, presentDays = 0, inconsistencyCount = 0;
+  const days = []; let totalWorked = 0, totalLate = 0, absences = 0, presentDays = 0, inconsistencyCount = 0, lunchShortTotal = 0, lunchShortDays = 0;
   let restDayCount = 0, scheduledWorkDays = 0;
   for (let d = 1; d <= daysInMonth; d++) {
     const dateStr = `${month}-${String(d).padStart(2, '0')}`;
@@ -4358,6 +4450,7 @@ function monthReport(user, month, includeLocation = false) { // month = 'YYYY-MM
     if (isRestDay) restDayCount++; else scheduledWorkDays++;
     if (absent) absences++;
     totalWorked += summary.workedMinutes; totalLate += summary.lateMinutes; inconsistencyCount += summary.inconsistencies.length;
+    if (summary.lunchAlert) { lunchShortTotal += summary.lunchShortMinutes; lunchShortDays++; }
     days.push({ ...summary, weekday, weekdayLabel: WEEKDAY_LABELS[weekday], isWorkday, isRestDay, absent });
   }
   const weekStarts = [...new Set(days.map(day => weekStartOf(day.date)))];
@@ -4366,9 +4459,11 @@ function monthReport(user, month, includeLocation = false) { // month = 'YYYY-MM
   const weeksOverLimit = weeks.filter(week => week.overLimit).length;
   return { user: publicUser(user), month, days, weeks,
     totals: { workedMinutes: totalWorked, worked: fmtMinutes(totalWorked),
-      lateMinutes: totalLate, absences, presentDays, workedDays: presentDays,
+      lateMinutes: totalLate, lunchShortMinutes: lunchShortTotal, lunchShortDays, absences, presentDays, workedDays: presentDays,
       restDays: restDayCount, scheduledWorkDays, overtimeMinutes,
-      overtime: fmtMinutes(overtimeMinutes), weeksOverLimit, inconsistencies: inconsistencyCount } };
+      overtime: fmtMinutes(overtimeMinutes), weeksOverLimit, inconsistencies: inconsistencyCount,
+      expectedDailyMinutes: expectedWorkMinutes(user), expectedDaily: fmtMinutes(expectedWorkMinutes(user)),
+      ...compensationTotals(days, month, today) } };
 }
 
 /* ---- integração ponto -> CRM: relatório de fim de ciclo ----
@@ -4446,7 +4541,8 @@ function integrationConfigured(secret) {
   const value = secret !== undefined ? secret : resolveSsIntegrationSecret();
   return typeof value === 'string' && value.length >= 16;
 }
-/* CSV mensal idêntico ao de /api/export.csv (mesmas linhas/colunas/BOM).
+/* CSV mensal idêntico ao de /api/export.csv (mesmas linhas/colunas/BOM,
+   incluindo as colunas de saldo de compensação da raiz).
    `reports` é reuso interno opcional para não recalcular o mês. */
 function buildMonthCsv(month, reports) {
   const csvCell = value => {
@@ -4457,7 +4553,7 @@ function buildMonthCsv(month, reports) {
   const monthReports = reports || db.users.map(user => monthReport(user, month, true));
   const lines = ['RELATÓRIO MENSAL DO PONTO — SS CAPITAL PRIME', `mes;${month}`, '',
     'BATIDAS DO MÊS',
-    'funcionario;email;data;dia_semana;tipo_dia;entrada;saida_almoco;volta_almoco;saida;horas_trabalhadas;atraso_min;falta;batida_corrigida;distancia_maxima_empresa_m;inconsistencias'];
+    'funcionario;email;data;dia_semana;tipo_dia;entrada;saida_almoco;volta_almoco;saida;horas_trabalhadas;atraso_min;falta;batida_corrigida;distancia_maxima_empresa_m;inconsistencias;saldo_compensacao_min;saldo_compensacao;intervalo_almoco_min;alerta_intervalo_almoco'];
   for (const report of monthReports) {
     const user = report.user;
     for (const day of report.days) {
@@ -4467,16 +4563,24 @@ function buildMonthCsv(month, reports) {
         day.worked, day.lateMinutes, day.absent ? 'SIM' : '',
         day.punches.some(p => p.corrected) ? 'SIM' : '',
         day.punches.reduce((max, p) => Math.max(max, p.location && p.location.distanceMeters ? p.location.distanceMeters : 0), 0) || '',
-        [...new Set(day.inconsistencies)].join(' + ')]));
+        [...new Set(day.inconsistencies)].join(' + '),
+        day.compensationCounted ? day.compensationMinutes : '',
+        day.compensationCounted ? day.compensation : '',
+        day.lunchMinutes === null ? '' : day.lunchMinutes,
+        day.lunchAlert ? `INTERVALO DE ALMOÇO MENOR QUE 2H — CONFERIR (${day.lunchShortMinutes} min a menos)` : '']));
     }
   }
   lines.push('', 'RESUMO DO MÊS PARA O CONTADOR',
-    'funcionario;email;mes;folgas_definidas;dias_previstos;dias_trabalhados;folgas_no_mes;faltas;atraso_min;horas_no_mes;horas_extras_semana;semanas_acima_do_limite;inconsistencias_no_mes');
+    'funcionario;email;mes;folgas_definidas;dias_previstos;dias_trabalhados;folgas_no_mes;faltas;atraso_min;horas_no_mes;horas_extras_semana;semanas_acima_do_limite;inconsistencias_no_mes;saldo_gerado_compensacao_min;saldo_gerado_compensacao;compensado_no_mes_min;compensado_no_mes;saldo_a_compensar_min;saldo_a_compensar;alerta_saldo_compensacao;dias_intervalo_almoco_menor_2h;intervalo_almoco_faltante_min');
   for (const report of monthReports) {
     const t = report.totals;
     lines.push(csvRow([report.user.name, report.user.email, month,
       report.user.restDayLabels.join(' e '), t.scheduledWorkDays, t.workedDays, t.restDays,
-      t.absences, t.lateMinutes, t.worked, t.overtime, t.weeksOverLimit, t.inconsistencies]));
+      t.absences, t.lateMinutes, t.worked, t.overtime, t.weeksOverLimit, t.inconsistencies,
+      t.compensationCreditMinutes, t.compensationCredit, t.compensationOffsetMinutes, t.compensationOffset,
+      t.compensationPendingMinutes, t.compensationPending,
+      t.compensationAlert ? 'SALDO POSITIVO NÃO COMPENSADO — CONFERIR COM O CONTADOR (PODE VIRAR HORA EXTRA)' : '',
+      t.lunchShortDays, t.lunchShortMinutes]));
   }
   lines.push('', 'HORAS POR SEMANA (segunda a domingo)',
     'funcionario;email;semana_inicio;semana_fim;horas_na_semana;limite_semanal;horas_extras;alerta_limite');
@@ -4494,7 +4598,8 @@ function buildCycleReportPayload(month) { // month = 'YYYY-MM' (ciclo)
     const t = report.totals;
     return { name: report.user.name, email: report.user.email,
       worked: t.worked, workedMinutes: t.workedMinutes, absences: t.absences,
-      lateMinutes: t.lateMinutes, overtime: t.overtime, overtimeMinutes: t.overtimeMinutes,
+      lateMinutes: t.lateMinutes, lunchShortMinutes: t.lunchShortMinutes, lunchShortDays: t.lunchShortDays,
+      overtime: t.overtime, overtimeMinutes: t.overtimeMinutes,
       inconsistencies: t.inconsistencies, presentDays: t.presentDays,
       scheduledWorkDays: t.scheduledWorkDays, restDays: t.restDays };
   });
@@ -4870,6 +4975,7 @@ const server = http.createServer(async (req, res) => {
         out.today = daySummary(me, today.date);
         out.nextPunch = nextPunchType(me.id, today.date);
         out.nextPunchLabel = out.nextPunch ? PUNCH_LABELS[out.nextPunch] : null;
+        out.canCloseDay = canCloseDay(me, today.date);
       }
       return send(res, 200, out);
     }
@@ -4882,7 +4988,8 @@ const server = http.createServer(async (req, res) => {
       if (!name || !validEmail(email)) return send(res, 400, { error: 'Informe nome e e-mail válidos.' });
       if (password.length < 12) return send(res, 400, { error: 'A senha precisa ter pelo menos 12 caracteres.' });
       const user = { id: id(), name, email, passwordHash: hashPassword(password), role: 'manager', active: true,
-        scheduleStart: '08:00', scheduleEnd: '18:00', restDays: [...DEFAULT_REST_DAYS], workdays: [1, 2, 3, 4, 5], createdAt: nowIso() };
+        scheduleStart: DEFAULT_SCHEDULE.start, scheduleEnd: DEFAULT_SCHEDULE.end,
+        restDays: [...DEFAULT_REST_DAYS], workdays: [1, 2, 3, 4, 5], createdAt: nowIso() };
       db.users.push(user); audit(user.id, 'setup', `Gestor criado: ${email}`); saveNow();
       const token = createSession(user.id);
       return send(res, 201, { me: publicUser(user) }, 'application/json; charset=utf-8',
@@ -4921,8 +5028,15 @@ const server = http.createServer(async (req, res) => {
     if (pathname === '/api/punch' && req.method === 'POST') {
       if (!requireAuth()) return;
       const now = new Date(); const today = partsInTz(now);
-      const type = nextPunchType(me.id, today.date);
-      if (!type) return send(res, 409, { error: 'Você já bateu os 4 pontos de hoje.' });
+      let type = nextPunchType(me.id, today.date);
+      if (!type) return send(res, 409, { error: 'Você já bateu os pontos de hoje.' });
+      /* folga curta: 2ª batida pode encerrar o dia como saída (sem almoço) */
+      const closeDay = body.closeDay === true;
+      if (closeDay) {
+        if (!canCloseDay(me, today.date))
+          return send(res, 400, { error: 'Encerrar o dia sem almoço só vale na 2ª batida de um dia de folga (ex.: sábado curto).' });
+        type = 'saida';
+      }
       const photo = parsePunchPhoto(body.photo);
       if (photo.error) return send(res, 400, { error: photo.error });
       /* Portaria 671: o registro nunca é bloqueado por localização.
@@ -4932,12 +5046,14 @@ const server = http.createServer(async (req, res) => {
       const photoFile = `${punchId}.${photo.ext}`;
       fs.writeFileSync(path.join(PHOTOS_DIR, photoFile), photo.buffer, { mode: 0o600 });
       const punch = { id: punchId, userId: me.id, type, at: now.toISOString(), source: 'web',
+        ...(closeDay ? { closedWithoutLunch: true } : {}),
         location,
         photo: { file: photoFile, mime: photo.mime, size: photo.buffer.length,
           sha256: crypto.createHash('sha256').update(photo.buffer).digest('hex') } };
       db.punches.push(punch);
       const where = location.distanceMeters !== null ? `a ${location.distanceMeters} m da empresa` : 'sem distância calculada';
       audit(me.id, 'punch', `${me.name} bateu ${PUNCH_LABELS[type]} às ${today.time} de ${today.date} (com foto, ${where})` +
+        (closeDay ? ' — encerramento de folga curta, sem almoço' : '') +
         (location.inconsistency ? ` — INCONSISTÊNCIA: ${location.inconsistency}` : ''));
       saveNow();
       const warning = location.inconsistency === 'FORA_DA_EMPRESA'
@@ -4950,7 +5066,8 @@ const server = http.createServer(async (req, res) => {
       return send(res, 201, { punch: { type, label: PUNCH_LABELS[type], time: today.time.slice(0, 5), date: today.date,
           distanceMeters: location.distanceMeters, radiusMeters: location.radiusMeters,
           inconsistency: location.inconsistency }, warning,
-        today: daySummary(me, today.date), nextPunch: nextPunchType(me.id, today.date) });
+        today: daySummary(me, today.date), nextPunch: nextPunchType(me.id, today.date),
+        canCloseDay: canCloseDay(me, today.date) });
     }
 
 
@@ -4997,10 +5114,10 @@ const server = http.createServer(async (req, res) => {
       const workdays = [0,1,2,3,4,5,6].filter(d => !restDays.includes(d));
       const user = { id: id(), name, email, passwordHash: hashPassword(password),
         role: body.role === 'manager' ? 'manager' : 'employee', active: true,
-        scheduleStart: /^\d{2}:\d{2}$/.test(body.scheduleStart || '') ? body.scheduleStart : '08:00',
-        scheduleEnd: /^\d{2}:\d{2}$/.test(body.scheduleEnd || '') ? body.scheduleEnd : '18:00',
+        scheduleStart: /^\d{2}:\d{2}$/.test(body.scheduleStart || '') ? body.scheduleStart : DEFAULT_SCHEDULE.start,
+        scheduleEnd: /^\d{2}:\d{2}$/.test(body.scheduleEnd || '') ? body.scheduleEnd : DEFAULT_SCHEDULE.end,
         restDays, workdays, createdAt: nowIso() };
-      db.users.push(user); audit(me.id, 'user.create', `${me.name} cadastrou ${name} (${email}); folgas: ${restDays.map(d => WEEKDAY_LABELS[d]).join(' e ')}`); saveNow();
+      db.users.push(user); audit(me.id, 'user.create', `${me.name} cadastrou ${name} (${email}); horário ${user.scheduleStart}–${user.scheduleEnd} (almoço flexível de 2h), folgas: ${restDays.map(d => WEEKDAY_LABELS[d]).join(' e ')}`); saveNow();
       return send(res, 201, { user: publicUser(user) });
     }
     if (pathname === '/api/users/rest-days' && req.method === 'POST') {
@@ -5118,4 +5235,4 @@ if (require.main === module) {
   checkPreviousCycleDelivery();
   setInterval(checkPreviousCycleDelivery, 60 * 60 * 1000).unref();
 }
-module.exports = { server, PUNCH_TYPES, PUNCH_LABELS, WEEKDAY_LABELS, fmtMinutes, partsInTz, weeklyLimitMinutes, normalizeRestDays, parsePunchPhoto, MAX_PHOTO_BYTES, distanceMeters, normalizeCompanyLocation, parsePunchLocation, assessPunchLocation, INCONSISTENCY_LABELS, DEFAULT_RADIUS_METERS, buildMonthCsv, buildCycleReportPayload, deliverCycleReport, getDb: () => db };
+module.exports = { server, PUNCH_TYPES, PUNCH_LABELS, WEEKDAY_LABELS, fmtMinutes, fmtSignedMinutes, partsInTz, weeklyLimitMinutes, normalizeRestDays, parsePunchPhoto, MAX_PHOTO_BYTES, distanceMeters, normalizeCompanyLocation, parsePunchLocation, assessPunchLocation, INCONSISTENCY_LABELS, DEFAULT_RADIUS_METERS, DEFAULT_SCHEDULE, LUNCH_MINUTES, lunchAssessment, expectedWorkMinutes, compensationForDay, compensationTotals, buildMonthCsv, buildCycleReportPayload, deliverCycleReport, getDb: () => db };
